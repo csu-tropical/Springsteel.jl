@@ -26,7 +26,9 @@
 #
 #   RACE-2: tileTransform! is @threads-safe ONLY because ibasis.data[:, v] and
 #            physical[:, v, :] are fully independent per v. Do not share basis
-#            objects across variables without reviewing this invariant.
+#            objects across variables without reviewing this invariant. The 1-D,
+#            RiRk and RRR methods are threaded over variables (the RiRk/RRR ones
+#            with per-chunk scratch, `_tileTransform_chunked!`).
 #
 #   RACE-3: splineTransform! reads from SharedArray. The caller must ensure
 #            the shared array is fully populated before any parallel reads begin.
@@ -2975,21 +2977,33 @@ RiRk (spline-i × spline-k) analog of the RZ [`tileTransform!`](@ref): the
 i-direction inverse transform is identical, while the k-direction uses cubic
 B-spline transforms (`SAtransform!`/`SItransform!`/`SIxtransform`/`SIxxtransform`)
 instead of Chebyshev. Populates all five derivative slots (value, ∂i, ∂i², ∂k, ∂k²).
+
+Variables are processed in parallel on the default thread pool (one contiguous
+chunk of variables per thread, at most one chunk per variable); each variable's
+arithmetic does not depend on the split, so the output is bitwise the same for any
+thread count. With one thread (or one variable) the call is serial and allocation-free.
 """
 function tileTransform!(sharedSpectral::SharedArray{real},
                           tile::_2DCartesianRiRk,
                           physical::Array{real},
                           spectral::Array{real})
+    return _tileTransform_chunked!(tile, physical, spectral,
+                                   _tile_nchunks(length(tile.params.vars)))
+end
+
+# Variables `vrange` of the RiRk tile transform, using the given scratch. Each variable
+# touches only its own splines (`ibasis.data[:, v]`, `kbasis.data[v]`) and its own slice
+# `physical[:, v, :]`, and the scratch is fully written before it is read, so any split of
+# the variables gives bitwise the same result as the serial loop (RACE-2).
+function _rirk_tile_vars!(tile::_2DCartesianRiRk, physical::Array{real},
+                          spectral::Array{real}, vrange::UnitRange{Int},
+                          splineBuffer::Matrix{real}, spline_scratch::Vector{real})
     iDim   = tile.params.iDim
     kDim   = tile.params.kDim
     b_iDim = tile.params.b_iDim
     b_kDim = tile.params.b_kDim
-    nvars  = length(tile.params.vars)
-    s = _scratch(tile)
-    splineBuffer   = s.splineBuffer
-    spline_scratch = s.spline_scratch
 
-    for v in 1:nvars
+    for v in vrange
         for dr in 0:2
             # i-direction inverse transform per vertical-spline-mode block
             for z in 1:b_kDim
@@ -3048,6 +3062,24 @@ function tileTransform!(sharedSpectral::SharedArray{real},
                     copyto!(view(physical, z1:z2, v, 3), kcol.uMish)
                 end
             end
+        end
+    end
+    return physical
+end
+
+function _tileTransform_chunked!(tile::_2DCartesianRiRk, physical::Array{real},
+                                 spectral::Array{real}, nchunks::Int)
+    nvars = length(tile.params.vars)
+    nch = clamp(nchunks, 1, max(nvars, 1))
+    if nch == 1
+        s = _scratch(tile)
+        _rirk_tile_vars!(tile, physical, spectral, 1:nvars, s.splineBuffer, s.spline_scratch)
+    else
+        pool = _tile_scratch_pool(tile, nch)
+        Threads.@threads :dynamic for c in 1:nch
+            sc = pool[c]
+            _rirk_tile_vars!(tile, physical, spectral, _chunk_range(nvars, nch, c),
+                             sc.splineBuffer, sc.spline_scratch)
         end
     end
     return physical
@@ -3174,18 +3206,28 @@ A-coefficients in `spectral` (populated by [`splineTransform!`](@ref)). This is 
 [`gridTransform`](@ref) with its first step reading the A-coefficients directly (no
 `SAtransform!`); the j and k legs are identical, so the seven slots follow the same
 convention (value, ∂i, ∂i², ∂j, ∂j², ∂k, ∂k²).
+
+Threaded over variables exactly as the RiRk method: bitwise independent of the thread
+count, serial and allocation-free with one thread.
 """
 function tileTransform!(sharedSpectral::SharedArray{real},
                         tile::_3DCartesianRRR,
                         physical::Array{real},
                         spectral::Array{real})
+    return _tileTransform_chunked!(tile, physical, spectral,
+                                   _tile_nchunks(length(tile.params.vars)))
+end
+
+# Variables `vrange` of the RRR tile transform with the scratch `s` (a `_ScratchRRR` or
+# `_TileScratchRRR`). Per-variable independent, as `_rirk_tile_vars!`.
+function _rrr_tile_vars!(tile::_3DCartesianRRR, physical::Array{real},
+                         spectral::Array{real}, vrange::UnitRange{Int}, s)
     iDim   = tile.params.iDim
     jDim   = tile.params.jDim
     kDim   = tile.params.kDim
     b_iDim = tile.params.b_iDim
     b_jDim = tile.params.b_jDim
     b_kDim = tile.params.b_kDim
-    s = _scratch(tile)
     splineBuffer_r     = s.splineBuffer_r
     splineBuffer_l     = s.splineBuffer_l
     splineBuffer_l_1st = s.splineBuffer_l_1st
@@ -3193,7 +3235,7 @@ function tileTransform!(sharedSpectral::SharedArray{real},
     scratch_i          = s.scratch_i
     scratch_j          = s.scratch_j
 
-    for v in 1:length(tile.params.vars)
+    for v in vrange
         for dr in 0:2
             # i-direction inverse transform from the A-coefficients
             for z in 1:b_kDim
@@ -3281,6 +3323,21 @@ function tileTransform!(sharedSpectral::SharedArray{real},
                     end
                 end
             end
+        end
+    end
+    return physical
+end
+
+function _tileTransform_chunked!(tile::_3DCartesianRRR, physical::Array{real},
+                                 spectral::Array{real}, nchunks::Int)
+    nvars = length(tile.params.vars)
+    nch = clamp(nchunks, 1, max(nvars, 1))
+    if nch == 1
+        _rrr_tile_vars!(tile, physical, spectral, 1:nvars, _scratch(tile))
+    else
+        pool = _tile_scratch_pool(tile, nch)
+        Threads.@threads :dynamic for c in 1:nch
+            _rrr_tile_vars!(tile, physical, spectral, _chunk_range(nvars, nch, c), pool[c])
         end
     end
     return physical

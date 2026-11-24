@@ -17,6 +17,7 @@
 # many transient grids should call `_clear_transform_scratch!(grid)` manually.
 
 const _TRANSFORM_SCRATCH = Dict{UInt, Any}()
+const _TRANSFORM_SCRATCH_LOCK = ReentrantLock()
 
 # ── Per-geometry typed scratch structs ─────────────────────────────────────
 
@@ -186,10 +187,18 @@ for (gridtype, scratchtype) in (
     )
     @eval @inline function _scratch(grid::$gridtype)::$scratchtype
         id = objectid(grid)
-        s = get(_TRANSFORM_SCRATCH, id, nothing)
-        if s === nothing
-            s = _build_scratch(grid)
-            _TRANSFORM_SCRATCH[id] = s
+        # Locked: transforms on different grids may run concurrently (e.g. a threaded
+        # loop over tiles), and a Dict must not be read while another task inserts.
+        lock(_TRANSFORM_SCRATCH_LOCK)
+        s = try
+            s0 = get(_TRANSFORM_SCRATCH, id, nothing)
+            if s0 === nothing
+                s0 = _build_scratch(grid)
+                _TRANSFORM_SCRATCH[id] = s0
+            end
+            s0
+        finally
+            unlock(_TRANSFORM_SCRATCH_LOCK)
         end
         return s::$scratchtype
     end
@@ -197,6 +206,86 @@ end
 
 # Manual cleanup hook — call when a grid is no longer needed.
 function _clear_transform_scratch!(grid::SpringsteelGrid)
-    delete!(_TRANSFORM_SCRATCH, objectid(grid))
+    lock(_TRANSFORM_SCRATCH_LOCK) do
+        delete!(_TRANSFORM_SCRATCH, objectid(grid))
+        delete!(_TILE_SCRATCH_POOL, objectid(grid))
+    end
     return nothing
 end
+
+# ── Per-chunk scratch for the threaded tile transforms ─────────────────────
+#
+# `tileTransform!` on RiRk and RRR tiles splits the variables into `nchunks` contiguous
+# ranges and runs them on `Threads.@threads :dynamic`. Each chunk needs its own copy of
+# the loop scratch; the copies are keyed by CHUNK index (never `threadid()`, which a task
+# can change mid-loop), so which thread runs a chunk cannot matter. Every variable's
+# arithmetic is independent of the split, so the result is bitwise the same for any
+# thread count. Only the buffers the tile transform uses are held (not the
+# spectralTransform staging arrays of `_ScratchRZ`/`_ScratchRRR`).
+
+struct _TileScratchRiRk
+    splineBuffer::Matrix{Float64}         # [iDim, b_kDim]
+    spline_scratch::Vector{Float64}       # [iDim]
+end
+
+struct _TileScratchRRR
+    splineBuffer_r::Array{Float64,3}      # [iDim, b_jDim, b_kDim]
+    splineBuffer_l::Matrix{Float64}       # [jDim, b_kDim]
+    splineBuffer_l_1st::Matrix{Float64}   # [jDim, b_kDim]
+    splineBuffer_l_2nd::Matrix{Float64}   # [jDim, b_kDim]
+    scratch_i::Vector{Float64}            # [iDim]
+    scratch_j::Vector{Float64}            # [jDim]
+end
+
+_tile_scratch_type(::_2DCartesianRiRk) = _TileScratchRiRk
+_tile_scratch_type(::_3DCartesianRRR)  = _TileScratchRRR
+
+_build_tile_scratch(g::_2DCartesianRiRk) =
+    _TileScratchRiRk(zeros(Float64, g.params.iDim, g.params.b_kDim), zeros(Float64, g.params.iDim))
+
+function _build_tile_scratch(g::_3DCartesianRRR)
+    p = g.params
+    return _TileScratchRRR(zeros(Float64, p.iDim, p.b_jDim, p.b_kDim),
+                           zeros(Float64, p.jDim, p.b_kDim),
+                           zeros(Float64, p.jDim, p.b_kDim),
+                           zeros(Float64, p.jDim, p.b_kDim),
+                           zeros(Float64, p.iDim), zeros(Float64, p.jDim))
+end
+
+_tile_scratch_fits(s::_TileScratchRiRk, g::_2DCartesianRiRk) =
+    size(s.splineBuffer) == (g.params.iDim, g.params.b_kDim)
+_tile_scratch_fits(s::_TileScratchRRR, g::_3DCartesianRRR) =
+    size(s.splineBuffer_r) == (g.params.iDim, g.params.b_jDim, g.params.b_kDim) &&
+    size(s.splineBuffer_l) == (g.params.jDim, g.params.b_kDim)
+
+const _TILE_SCRATCH_POOL = Dict{UInt, Any}()
+
+# At least `n` per-chunk scratch structs for `grid` (grown on demand; rebuilt if an
+# object id was recycled by a grid of different shape).
+function _tile_scratch_pool(grid::Union{_2DCartesianRiRk, _3DCartesianRRR}, n::Int)
+    T = _tile_scratch_type(grid)
+    id = objectid(grid)
+    lock(_TRANSFORM_SCRATCH_LOCK)
+    pool = try
+        p = get(_TILE_SCRATCH_POOL, id, nothing)
+        if !(p isa Vector{T}) || isempty(p) || !_tile_scratch_fits(p[1], grid)
+            p = T[]
+            _TILE_SCRATCH_POOL[id] = p
+        end
+        p = p::Vector{T}
+        while length(p) < n
+            push!(p, _build_tile_scratch(grid))
+        end
+        p
+    finally
+        unlock(_TRANSFORM_SCRATCH_LOCK)
+    end
+    return pool::Vector{T}
+end
+
+# Number of chunks a tile transform over `nvars` variables uses: one per thread of the
+# default pool, never more than there are variables.
+_tile_nchunks(nvars::Int) = max(1, min(Threads.nthreads(), nvars))
+
+# Contiguous split of 1:n into `nch` ranges; chunk `c` of it.
+@inline _chunk_range(n::Int, nch::Int, c::Int) = (div((c - 1) * n, nch) + 1):div(c * n, nch)

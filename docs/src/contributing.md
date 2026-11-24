@@ -277,6 +277,16 @@ because:
 Any refactor that shares a basis across variables or changes the
 physical array layout introduces a race.
 
+The `RiRk` and `RRR` `tileTransform!` methods rely on the same invariant
+(`ibasis.data[:, v]`, `kbasis.data[v]` / `jbasis.data[:, :, v]`,
+`kbasis.data[:, :, v]` and `physical[:, v, :]` are per variable). They split
+the variables into contiguous chunks run under `Threads.@threads :dynamic`,
+each chunk with its own loop scratch keyed by the chunk index (never
+`threadid()`), so the result is bitwise independent of the thread count, and
+nesting inside a caller's threaded loop over distinct tiles is safe.
+Geometries whose transform shares a basis across variables (e.g. `RLR`, whose
+`jbasis.data[r, z]` has no variable index) cannot be threaded this way.
+
 ### RACE-3: `splineTransform!` needs fully-populated `SharedArray`
 
 **File**: `tiling.jl` (`splineTransform!`).
