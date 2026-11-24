@@ -175,3 +175,109 @@ function ref_tileTransform_v130!(tile::Springsteel._3DCartesianRRR,
     end
     return physical
 end
+
+# v1.3.0 RLR tile transform. Allocating SI calls are written as the allocating per-point
+# path; the Fourier calls (FA/FI/FIx/FIxx on the shared rings) are the unchanged v1.3.0
+# functions.
+_ref_SIalloc(s, d) = _RCB.SItransform(s.params, s.a, s.mishPoints, d)
+const _RFO = Springsteel.Fourier
+
+function ref_tileTransform_v130!(tile::Springsteel._RLRGrid,
+                                 physical::Array{Float64}, spectral::Array{Float64})
+    kDim_wn = tile.params.iDim + tile.params.patchOffsetL
+    kDim    = tile.params.kDim
+    b_kDim  = tile.params.b_kDim
+    iDim    = tile.params.iDim
+    b_iDim  = tile.params.b_iDim
+
+    splineBuffer    = zeros(Float64, iDim, 3)
+    kspline_scratch = Vector{Float64}(undef, kDim)
+
+    for v in values(tile.params.vars)
+        kspl = tile.kbasis.data[v]
+        for dr in 0:2
+            for z_b in 1:b_kDim
+                r1 = (z_b - 1) * b_iDim * (1 + kDim_wn * 2) + 1
+                r2 = r1 + b_iDim - 1
+                tile.ibasis.data[1, v].a .= spectral[r1:r2, v]
+                splineBuffer[:, 1] .= dr == 0 ? _ref_SI0!(tile.ibasis.data[1, v]) :
+                                      _ref_SIalloc(tile.ibasis.data[1, v], dr)
+                for r in 1:iDim
+                    tile.jbasis.data[r, z_b].b[1] = splineBuffer[r, 1]
+                end
+                for k in 1:kDim_wn
+                    p  = (k - 1) * 2
+                    p1 = r2 + 1 + (p * b_iDim)
+                    p2 = p1 + b_iDim - 1
+                    tile.ibasis.data[2, v].a .= spectral[p1:p2, v]
+                    splineBuffer[:, 2] .= dr == 0 ? _ref_SI0!(tile.ibasis.data[2, v]) :
+                                          _ref_SIalloc(tile.ibasis.data[2, v], dr)
+                    p1 = p2 + 1
+                    p2 = p1 + b_iDim - 1
+                    tile.ibasis.data[3, v].a .= spectral[p1:p2, v]
+                    splineBuffer[:, 3] .= dr == 0 ? _ref_SI0!(tile.ibasis.data[3, v]) :
+                                          _ref_SIalloc(tile.ibasis.data[3, v], dr)
+                    for r in 1:iDim
+                        if k <= r + tile.params.patchOffsetL
+                            rk = k + 1
+                            ik = tile.jbasis.data[r, z_b].params.bDim - k + 1
+                            tile.jbasis.data[r, z_b].b[rk] = splineBuffer[r, 2]
+                            tile.jbasis.data[r, z_b].b[ik] = splineBuffer[r, 3]
+                        end
+                    end
+                end
+                for r in 1:iDim
+                    _RFO.FAtransform!(tile.jbasis.data[r, z_b])
+                end
+            end
+
+            zi = 1
+            for r in 1:iDim
+                ri      = r + tile.params.patchOffsetL
+                lpoints = 4 + 4*ri
+                ringBuffer = zeros(Float64, lpoints, b_kDim)
+                for dl in 0:2
+                    if dr > 0 && dl > 0
+                        continue
+                    end
+                    for z_b in 1:b_kDim
+                        ring = tile.jbasis.data[r, z_b]
+                        if dr == 0
+                            ringBuffer[:, z_b] .= dl == 0 ? _RFO.FItransform!(ring) :
+                                                  dl == 1 ? _RFO.FIxtransform(ring) :
+                                                            _RFO.FIxxtransform(ring)
+                        else
+                            ringBuffer[:, z_b] .= _RFO.FItransform!(ring)
+                        end
+                    end
+                    for l in 1:lpoints
+                        for z_b in 1:b_kDim
+                            kspl.b[z_b] = ringBuffer[l, z_b]
+                        end
+                        _RCB.SAtransform!(kspl)
+                        z1 = zi + (l-1)*kDim
+                        z2 = z1 + kDim - 1
+                        _ref_SI0!(kspl)
+                        if dr == 0 && dl == 0
+                            physical[z1:z2, v, 1] .= kspl.uMish
+                            _ref_SI!(kspl, kspline_scratch, 1)
+                            physical[z1:z2, v, 6] .= kspline_scratch
+                            _ref_SI!(kspl, kspline_scratch, 2)
+                            physical[z1:z2, v, 7] .= kspline_scratch
+                        elseif dr == 0 && dl == 1
+                            physical[z1:z2, v, 4] .= kspl.uMish
+                        elseif dr == 0 && dl == 2
+                            physical[z1:z2, v, 5] .= kspl.uMish
+                        elseif dr == 1
+                            physical[z1:z2, v, 2] .= kspl.uMish
+                        else
+                            physical[z1:z2, v, 3] .= kspl.uMish
+                        end
+                    end
+                end
+                zi += lpoints * kDim
+            end
+        end
+    end
+    return physical
+end

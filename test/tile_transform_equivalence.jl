@@ -107,9 +107,51 @@ include(joinpath(@__DIR__, "helpers", "tile_reference_v130.jl"))
         @test counts[:chunkbad] == 0
     end
 
+    @testset "RLR" begin
+        # The rings jbasis.data[r, z_b] are shared by all variables, so the threaded
+        # transform works on per-chunk copies of their buffers; the FFT plans are the
+        # rings' own. That reproduces v1.3.0 only if an HC2R execute leaves its input
+        # unchanged (FFTW's default for hc2r is DESTROY_INPUT): pin it for the ring sizes.
+        FO = Springsteel.Fourier
+        nalter = 0
+        for n in 8:4:400
+            ring = FO.Fourier1D(FO.FourierParameters(ymin = 0.0, yDim = n, kmax = n ÷ 4 - 1,
+                                                     bDim = 2 * (n ÷ 4 - 1) + 1))
+            x = [sin(1.3i) + 0.1 for i in 1:n]; x0 = copy(x)
+            CB.LinearAlgebra.mul!(zeros(n), ring.ifftPlan, x)
+            nalter += x != x0
+        end
+        @test nalter == 0
+
+        counts = Dict(:nel => 0, :bad => 0, :chunkbad => 0, :ntile => 0)
+        rbcs = [(CB.R1T0, CB.R1T1), (CB.R1T1, CB.R0), (CB.R0, CB.R3X), (CB.R1T0, CB.R2T10)]
+        for (ib, (BCL, BCR)) in enumerate(rbcs), (nc, off) in ((6, 0), (7, 6)),
+                kmax in (-1, 2), nv in (1, 3)
+            names = ["q$v" for v in 1:nv]
+            vars = Dict(names[v] => v for v in 1:nv)
+            kbc(o) = Dict{String,Any}(names[v] => allbcs[mod1(v + o + ib, length(allbcs))] for v in 1:nv)
+            gp = SpringsteelGridParameters(geometry = "RLR", num_cells = nc,
+                iMin = 0.0, iMax = 40.0, kMin = 0.0, kMax = 10.0, num_cells_k = 3,
+                vars = vars, patchOffsetL = off,
+                max_wavenumber = Dict("default" => kmax),
+                BCL = Dict("default" => BCL), BCR = Dict("default" => BCR),
+                BCB = kbc(0), BCT = kbc(4))
+            patch = fill_patch!(createGrid(gp), nv)
+            sweep_tiles!(counts, patch, nv, (1, 2))
+        end
+        @test counts[:ntile] > 40
+        @test counts[:bad] == 0
+        @test counts[:chunkbad] == 0
+    end
+
     @testset "allocation-free serial path; nested threading" begin
         CB = CubicBSpline
-        mk(geom) = geom == "RiRk" ?
+        mk(geom) = geom == "RLR" ?
+            SpringsteelGridParameters(geometry = "RLR", num_cells = 6, iMin = 0.0, iMax = 40.0,
+                kMin = 0.0, kMax = 10.0, num_cells_k = 3, vars = Dict("a" => 1, "b" => 2, "c" => 3),
+                BCL = Dict("default" => CB.R1T0), BCR = Dict("default" => CB.R0),
+                BCB = Dict("default" => CB.R1T0), BCT = Dict("default" => CB.R0)) :
+                   geom == "RiRk" ?
             SpringsteelGridParameters(geometry = "RiRk", num_cells = 10, iMin = 0.0, iMax = 90.0,
                 kMin = 0.0, kMax = 12.0, num_cells_k = 6, vars = Dict("a" => 1, "b" => 2, "c" => 3),
                 BCL = Dict("default" => CB.PERIODIC), BCR = Dict("default" => CB.PERIODIC),
@@ -121,7 +163,7 @@ include(joinpath(@__DIR__, "helpers", "tile_reference_v130.jl"))
                 BCU = Dict("default" => CB.R1T1), BCD = Dict("default" => CB.R0),
                 BCB = Dict("default" => CB.R1T0), BCT = Dict("default" => CB.R0))
         nalloc = 0; nalloc_pub = 0; nbad = 0
-        for geom in ("RiRk", "RRR")
+        for geom in ("RiRk", "RRR", "RLR")
             patch = fill_patch!(createGrid(mk(geom)), 3)
             shared = SharedArray{Float64}(size(patch.spectral)); shared[:, :] .= patch.spectral
             tiles = calcTileSizes(patch, 2)
@@ -148,7 +190,7 @@ include(joinpath(@__DIR__, "helpers", "tile_reference_v130.jl"))
         end
         # Zero on Julia >= 1.11. On 1.10 the v1.3.0 methods themselves allocate 400 B per
         # call (constant in grid size, measured on 1.10.12), and so do these: no regression.
-        nmax = VERSION >= v"1.11" ? 0 : 2 * 400
+        nmax = VERSION >= v"1.11" ? 0 : 3 * 400
         @test nalloc <= nmax
         @test nalloc_pub <= nmax
         @test nbad == 0

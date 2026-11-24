@@ -237,8 +237,42 @@ struct _TileScratchRRR
     scratch_j::Vector{Float64}            # [jDim]
 end
 
+# RLR: besides the loop buffers, a private copy of the RING buffers. The rings
+# `jbasis.data[r, z_b]` carry no variable index — every variable's azimuthal leg runs
+# through the same Fourier1D objects — so a chunk keeps its own ring B-coefficients
+# (`bstore[r]`, one column per vertical mode) and one set of A-coefficient / derivative /
+# output buffers per radius, and executes the rings' (shared, read-only) FFT plans and
+# phase filters on them. The buffers handed to FFTW are whole Vectors of the ring's
+# length, as the rings' own are: FFTW.jl needs the plan's size and alignment, and a view
+# would cost an allocation per execute.
+struct _TileScratchRLR
+    splineBuffer::Matrix{Float64}         # [iDim, 3]
+    scratch_i::Vector{Float64}            # [iDim]
+    kspline_scratch::Vector{Float64}      # [kDim]
+    bstore::Vector{Matrix{Float64}}       # [r] -> [ring bDim, b_kDim]
+    abuf::Vector{Vector{Float64}}         # [r] -> [ring yDim]
+    axbuf::Vector{Vector{Float64}}        # [r] -> [ring yDim]
+    scrbuf::Vector{Vector{Float64}}       # [r] -> [ring yDim]
+    outbuf::Vector{Vector{Float64}}       # [r] -> [ring yDim]
+    ringBuffer::Matrix{Float64}           # [max yDim, b_kDim]
+end
+
 _tile_scratch_type(::_2DCartesianRiRk) = _TileScratchRiRk
 _tile_scratch_type(::_3DCartesianRRR)  = _TileScratchRRR
+_tile_scratch_type(::_RLRGrid)         = _TileScratchRLR
+
+_rlr_max_ydim(g::_RLRGrid) = maximum(g.jbasis.data[r, 1].params.yDim for r in 1:g.params.iDim)
+
+function _build_tile_scratch(g::_RLRGrid)
+    p = g.params
+    yd(r) = g.jbasis.data[r, 1].params.yDim
+    ring_bufs() = [zeros(Float64, yd(r)) for r in 1:p.iDim]
+    return _TileScratchRLR(zeros(Float64, p.iDim, 3), zeros(Float64, p.iDim),
+                           zeros(Float64, p.kDim),
+                           [zeros(Float64, g.jbasis.data[r, 1].params.bDim, p.b_kDim) for r in 1:p.iDim],
+                           ring_bufs(), ring_bufs(), ring_bufs(), ring_bufs(),
+                           zeros(Float64, _rlr_max_ydim(g), p.b_kDim))
+end
 
 _build_tile_scratch(g::_2DCartesianRiRk) =
     _TileScratchRiRk(zeros(Float64, g.params.iDim, g.params.b_kDim), zeros(Float64, g.params.iDim))
@@ -254,6 +288,12 @@ end
 
 _tile_scratch_fits(s::_TileScratchRiRk, g::_2DCartesianRiRk) =
     size(s.splineBuffer) == (g.params.iDim, g.params.b_kDim)
+_tile_scratch_fits(s::_TileScratchRLR, g::_RLRGrid) =
+    size(s.splineBuffer, 1) == g.params.iDim && length(s.kspline_scratch) == g.params.kDim &&
+    length(s.bstore) == g.params.iDim &&
+    size(s.ringBuffer) == (_rlr_max_ydim(g), g.params.b_kDim) &&
+    all(size(s.bstore[r]) == (g.jbasis.data[r, 1].params.bDim, g.params.b_kDim) &&
+        length(s.abuf[r]) == g.jbasis.data[r, 1].params.yDim for r in 1:g.params.iDim)
 _tile_scratch_fits(s::_TileScratchRRR, g::_3DCartesianRRR) =
     size(s.splineBuffer_r) == (g.params.iDim, g.params.b_jDim, g.params.b_kDim) &&
     size(s.splineBuffer_l) == (g.params.jDim, g.params.b_kDim)
@@ -262,7 +302,7 @@ const _TILE_SCRATCH_POOL = Dict{UInt, Any}()
 
 # At least `n` per-chunk scratch structs for `grid` (grown on demand; rebuilt if an
 # object id was recycled by a grid of different shape).
-function _tile_scratch_pool(grid::Union{_2DCartesianRiRk, _3DCartesianRRR}, n::Int)
+function _tile_scratch_pool(grid::Union{_2DCartesianRiRk, _3DCartesianRRR, _RLRGrid}, n::Int)
     T = _tile_scratch_type(grid)
     id = objectid(grid)
     lock(_TRANSFORM_SCRATCH_LOCK)

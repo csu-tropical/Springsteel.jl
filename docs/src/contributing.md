@@ -284,8 +284,12 @@ the variables into contiguous chunks run under `Threads.@threads :dynamic`,
 each chunk with its own loop scratch keyed by the chunk index (never
 `threadid()`), so the result is bitwise independent of the thread count, and
 nesting inside a caller's threaded loop over distinct tiles is safe.
-Geometries whose transform shares a basis across variables (e.g. `RLR`, whose
-`jbasis.data[r, z]` has no variable index) cannot be threaded this way.
+`RLR` shares its Fourier rings `jbasis.data[r, z]` across variables; its
+threaded `tileTransform!` therefore gives each chunk private copies of the ring
+buffers and only reads the rings' FFT plans and phase filters (plan execution
+through `mul!` is thread-safe in FFTW; plan creation is not, and the tile
+transform creates none). Other geometries that share a basis across variables
+(`RLZ`, `SLZ`, `SLR`) are not threaded.
 
 ### RACE-3: `splineTransform!` needs fully-populated `SharedArray`
 
