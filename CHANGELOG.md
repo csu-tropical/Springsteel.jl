@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster inverse spline transforms at the mish, bitwise unchanged.** `SItransform!`,
+  `SItransform(spline, u)`, `SIxtransform` / `SIxxtransform` (allocating and in-place),
+  the explicit-points forms when the points are the spline's own `mishPoints` (checked by
+  identity), and `SIInttransform!` now read basis weights tabulated once per spline
+  template instead of calling `basis` four times per point on every call. The weights
+  are produced by `basis` and summed in the same order, so results are bitwise identical
+  to v1.3.0 for every boundary condition, cell count and quadrature (tested over a
+  sweep). Calls at any other points are unchanged. About 20x faster per call (150
+  points: 3.3 µs → 0.18 µs), and every grid or tile transform that evaluates splines at
+  the mish benefits. Memory: about 17 kB per distinct `SplineParameters` at 50 cells,
+  shared like `mishPoints`. `Spline1D` has one new private field.
+
+- **`tileTransform!` on `RiRk` and `RRR` tiles is multithreaded over variables.** One
+  contiguous chunk of variables per thread of the default pool, each with its own
+  scratch; the output is bitwise identical to v1.3.0 and independent of the thread
+  count, and nesting inside a caller's threaded loop over distinct tiles is safe. With
+  one thread the call is serial and allocation-free as before; with several it allocates
+  only the task objects (~6 kB per call at 8 threads) and keeps one scratch copy per
+  thread (about 65 kB for a 150×150 RiRk tile, 0.65 MB for a 60×60×150 RRR tile).
+  Together with the faster SI, a 150-column × 150-level × 24-variable RiRk tile goes
+  from 80 ms to 15 ms on one thread and 2.8 ms on eight; a 3,600-column RRR tile from
+  3.0 s to 0.75 s and 0.13 s. Other geometries' tile transforms are not threaded.
+
 ## [1.3.0] - 2026-11-04
 
 ### Added
