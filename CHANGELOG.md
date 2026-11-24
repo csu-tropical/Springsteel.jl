@@ -30,7 +30,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   thread (about 65 kB for a 150×150 RiRk tile, 0.65 MB for a 60×60×150 RRR tile).
   Together with the faster SI, a 150-column × 150-level × 24-variable RiRk tile goes
   from 80 ms to 15 ms on one thread and 2.8 ms on eight; a 3,600-column RRR tile from
-  3.0 s to 0.75 s and 0.13 s. Other geometries' tile transforms are not threaded.
+  3.0 s to 0.75 s and 0.13 s.
+
+- **`tileTransform!` on `RLR` tiles is multithreaded over variables and allocation-free.**
+  The azimuthal rings `jbasis.data[r, z]` are shared by all variables, so each chunk of
+  variables works on private copies of the ring buffers and only reads the rings' FFT
+  plans and phase filters. Bitwise identical to v1.3.0 and independent of the thread
+  count. Per call it previously allocated 0.2–1 GB; now nothing on one thread (Julia
+  ≥ 1.11). Per-thread scratch is about 0.5 MB (rlr_60km, 30 radii), 1.3 MB (TC inner
+  patch, 48 radii) or 3 MB (TC outer patch, radii 37–84), at 50 vertical cells.
+  24-variable tiles, 1 → 6 threads (v1.3.0 in brackets): 30 radii 0.30 → 0.07 s (1.5 s);
+  48 radii 0.96 → 0.14 s (3.8 s); 48 radii offset 36 2.4 → 0.50 s (9.6 s).
+  Behaviour change: the rings' buffers are no longer written by this call, so they no
+  longer hold the last variable's azimuthal coefficients afterwards (they are scratch
+  for every transform, which writes them before reading). `RLZ`, `SLZ`, `SLR`, `RL`,
+  `SL` and `RZ` tile transforms are not threaded by this release (they get the
+  faster SI).
 
 - **`SAtransform!` no longer looks up the BC Dicts on every call.** Whether a spline
   carries inhomogeneous boundary data in `ahat` (R3X, R1T1X) is recorded when it is
