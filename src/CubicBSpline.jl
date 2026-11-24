@@ -654,6 +654,10 @@ struct Spline1D
     # shared like `mishPoints` (see `_MishBasisWeights`). `nothing` only if tabulation was
     # not possible, in which case the mish transforms take the per-point `basis()` path.
     _mish_weights::Union{Nothing, _MishBasisWeights}
+    # `_has_ahat(params)`, recorded at construction: whether the SA solve carries `ahat`
+    # (R3X / R1T1X). The BC set is fixed for the life of a spline — Γ and the factorisations
+    # are built from it and no API adds or removes BC entries; `ahat` itself stays live.
+    _ahat_bc::Bool
 end
 
 """
@@ -1126,7 +1130,7 @@ function Spline1D(sp::SplineParameters; lower::Union{Nothing,AbstractVector} = n
                       zeros(real, sp.bDim),
                       t._sb_matrix,
                       real[], real[], Ref(zero(real)),
-                      t._mish_weights)
+                      t._mish_weights, _has_ahat(t.params))
     lower === nothing || set_lower_bound!(spline, lower)
     return spline
 end
@@ -1496,7 +1500,7 @@ function SAtransform(spline::Spline1D, b::AbstractVector)
     # spline.ahat; honor them exactly as the in-place SAtransform! does. The
     # tiled b→a path (3-arg splineTransform!) relies on this so that patch
     # splines coupled to a nest neighbor reconstruct with the donated border.
-    if _has_ahat(spline.params)
+    if _has_ahat(spline)
         btilde = spline.gammaBC * (b .- (spline.pq * spline.ahat))
         return (spline.gammaBC' * (spline.pqFactor \ btilde)) .+ spline.ahat
     end
@@ -1516,6 +1520,10 @@ _has_ahat(sp::SplineParameters) =
     haskey(sp.BCL, "R3X") || haskey(sp.BCR, "R3X") ||
     haskey(sp.BCL, "X1")  || haskey(sp.BCR, "X1")
 
+# The same answer for a constructed spline, without the per-call Dict lookups (four `haskey`
+# on abstractly typed Dicts were ~19% of an SAtransform!).
+@inline _has_ahat(spline::Spline1D) = spline._ahat_bc
+
 function SAtransform!(spline::Spline1D)
     # In-place SA transform: writes spline.a from spline.b (and spline.ahat for R3X).
     # Uses pre-allocated scratch buffers and `mul!`/`ldiv!` for fully in-place ops.
@@ -1524,7 +1532,7 @@ function SAtransform!(spline::Spline1D)
     #   Non-R3X path:    a = γ' (PQ \ (γ b))
     #   R3X path:        a = γ' (PQ \ (γ (b - pq·ahat))) + ahat
     γ = spline.gammaBC
-    if _has_ahat(spline.params)
+    if _has_ahat(spline)
         # _scratch_btilde = b - pq·ahat   (bDim-length)
         mul!(spline._scratch_btilde, spline.pq, spline.ahat)
         @. spline._scratch_btilde = spline.b - spline._scratch_btilde
@@ -1729,7 +1737,7 @@ function _apply_lower_bound!(spline::Spline1D)
     # `_scratch_Mout` already holds the unconstrained interior solution y.
     _bound_free_space!(spline, spline._scratch_Mout)
     mul!(spline.a, spline.gammaBC', spline._scratch_Mout)
-    _has_ahat(spline.params) && (@. spline.a += spline.ahat)
+    _has_ahat(spline) && (@. spline.a += spline.ahat)
     return spline.a
 end
 
@@ -1748,11 +1756,11 @@ function _apply_lower_bound_to!(spline::Spline1D, a::AbstractVector)
     γ = spline.gammaBC
     y = spline._scratch_Mout
     @inbounds for i in 1:γ.Minterior
-        y[i] = a[i + γ.rankL] - (_has_ahat(spline.params) ? spline.ahat[i + γ.rankL] : 0.0)
+        y[i] = a[i + γ.rankL] - (_has_ahat(spline) ? spline.ahat[i + γ.rankL] : 0.0)
     end
     _bound_free_space!(spline, y) || return a
     mul!(a, γ', y)
-    _has_ahat(spline.params) && (@. a += spline.ahat)
+    _has_ahat(spline) && (@. a += spline.ahat)
     return a
 end
 
@@ -1777,7 +1785,7 @@ function _bound_free_space!(spline::Spline1D, y::AbstractVector)
 
     # The inhomogeneous branch solves a = Γᵀy + ahat, so the constraint on the free space is
     # Γᵀy ≥ L - ahat. `ahat` is a constant offset, so the mass functional is unaffected.
-    if _has_ahat(spline.params)
+    if _has_ahat(spline)
         @. Leff = L - spline.ahat
     else
         copyto!(Leff, L)
