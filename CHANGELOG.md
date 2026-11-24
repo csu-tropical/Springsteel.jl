@@ -32,6 +32,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from 80 ms to 15 ms on one thread and 2.8 ms on eight; a 3,600-column RRR tile from
   3.0 s to 0.75 s and 0.13 s. Other geometries' tile transforms are not threaded.
 
+- **`SAtransform!` no longer looks up the BC Dicts on every call.** Whether a spline
+  carries inhomogeneous boundary data in `ahat` (R3X, R1T1X) is recorded when it is
+  built (a private `Spline1D` field); the BC set is fixed for a spline's life, and
+  `ahat` values set through `set_ahat_r3x!` / `set_ahat_neumann!` are still read live.
+  Bitwise unchanged; saves ~50–80 ns of a 0.4–1.7 µs solve.
+
+### Fixed
+
+- **Degenerate cubic-spline boundary-condition sets are rejected at construction.**
+  With too few cells for the BCs, fewer free coefficients remain than the BCs are
+  expressed in; such a spline used to construct and then write out of bounds in the
+  `@inbounds` Γ apply on the first SA/SIInt call (memory corruption), or fail later
+  with an unrelated error. `Spline1D` now throws an `ArgumentError` naming the BCs, the
+  cell count and the minimum, `max(1, rows + rankL + rankR - 3)` cells, where the ranks
+  are R0 0, R1T* 1, R2T* 2, R3/R3X 3, PERIODIC 1 (left) / 2 (right), and `rows` is the
+  larger of the two sides' Γ rows (R1T* 2, R2T* 1, PERIODIC 1 left / 2 right,
+  R0/R3/R3X 0). Every set with enough cells constructs exactly as before.
+
 ## [1.3.0] - 2026-11-04
 
 ### Added
