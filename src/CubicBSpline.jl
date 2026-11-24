@@ -306,6 +306,43 @@ function _validate_spline_params(sp::SplineParameters)
             "Gauss-Legendre tables only available for mubar 1–$(_MAX_GAUSS_MUBAR), got $(sp.mubar). " *
             "Use quadrature=:regular for larger mubar."))
     end
+    _validate_bc_cell_count(sp)
+end
+
+# Rank of a cubic-spline BC (coefficients it slaves) and the number of free-coefficient rows
+# of Γ its slaved coefficients are written in, as built by `GammaBC` / `calcGammaBC`:
+#   α1 (R1T0, R1T1, R1T2, R1T1X): rank 1, two rows   α2 (R2T10, R2T20): rank 2, one row
+#   R0: rank 0, none   R3 / R3X: rank 3, none   PERIODIC: rank 1 left / 2 right, 1 / 2 rows
+# `nothing` for a BC GammaBC does not recognise (it raises its own error).
+function _bc_rank_rows(bc::Dict, side::Symbol)
+    haskey(bc, "α1") && return (1, 2)
+    haskey(bc, "α2") && return (2, 1)
+    bc == R0 && return (0, 0)
+    (bc == R3 || haskey(bc, "R3X")) && return (3, 0)
+    bc == PERIODIC && return side === :left ? (1, 1) : (2, 2)
+    return nothing
+end
+
+# A BC set is degenerate when the free space Minterior = num_cells + 3 - rankL - rankR has
+# fewer rows than either side's slaved coefficients are expressed in. Γ cannot represent such
+# a set, and the @inbounds Γ applies in SAtransform!/SIIntcoefficients! would index outside
+# it, so reject it here with the minimum cell count instead.
+function _validate_bc_cell_count(sp::SplineParameters)
+    L = _bc_rank_rows(sp.BCL, :left)
+    R = _bc_rank_rows(sp.BCR, :right)
+    (L === nothing || R === nothing) && return nothing
+    (rL, needL), (rR, needR) = L, R
+    need = max(needL, needR)
+    Minterior = sp.num_cells + 3 - rL - rR
+    if Minterior < need
+        ncmin = max(1, need + rL + rR - 3)
+        throw(ArgumentError(
+            "boundary conditions BCL = $(sp.BCL), BCR = $(sp.BCR) need at least $ncmin " *
+            "cells, got num_cells = $(sp.num_cells): they constrain $(rL) + $(rR) of the " *
+            "$(sp.num_cells + 3) coefficients, leaving $(Minterior) free, and they are " *
+            "expressed in $(need) free coefficient(s)."))
+    end
+    return nothing
 end
 
 # BC kind codes for GammaBC fast-path dispatch (Int8 to keep struct compact).

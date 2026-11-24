@@ -27,8 +27,11 @@
                                  quadrature = quad, BCL = BCL, BCR = BCR)
         s = try
             CB.Spline1D(sp)
-        catch
-            nskip += 1          # BC set not constructible at this size (too few cells)
+        catch e
+            # rejected as degenerate (too few cells for the BC set), or numerically singular
+            # (one quadrature point in one cell); anything else is a real failure
+            e isa ArgumentError || nameof(typeof(e)) === :PosDefException || rethrow()
+            nskip += 1
             continue
         end
         s._mish_weights === nothing && (nnocache += 1)
@@ -61,9 +64,7 @@
         # a longer output: only the first mishDim entries are written
         u = fill(7.0, n + 3); CB.SItransform(s, u)
         nbad += !(sameb(u[1:n], ref[1]) && all(==(7.0), u[n+1:end]))
-        # the integral path evaluates at the mish too (needs a non-degenerate interior
-        # space: with fewer than 2 free coefficients the Γ apply itself is out of range)
-        size(s.gammaBC, 1) >= 2 || continue
+        # the integral path evaluates at the mish too
         f = [cos(0.7 * i) for i in 1:n]
         uI = zeros(n); CB.SIInttransform!(s, f, uI, 0.5)
         uR = CB.SItransform(sp, s.a, pts, zeros(n), 0) .+ 0.5   # s.a now holds aInt
