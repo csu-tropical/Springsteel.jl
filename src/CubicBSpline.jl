@@ -521,6 +521,30 @@ function LinearAlgebra.mul!(out::AbstractVector{Float64},
 end
 
 """
+    _MishBasisWeights
+
+Internal. The cubic B-spline basis values at a spline's own mish points, for the inverse
+transforms `SItransform` (derivative 0), `SIxtransform` (1) and `SIxxtransform` (2).
+
+The mish is fixed for the life of a spline, so the per-point work the arbitrary-points
+`SItransform(sp, a, points, u, derivative)` repeats on every call (locating the support,
+applying the `-1 ≤ m ≤ num_cells+1` guard, evaluating `basis` four times) is done once
+here. Entry `w[t, i, d+1]` is `basis(sp, m, x_i, d)` for the `t`-th in-range node `m` of
+point `i`, in the order the per-point loop visits them, and coefficient `first[i] + t - 1`
+pairs with it. The weights are produced BY `basis`, and the cached transform sums
+`w * a` terms into a zero in the same order, so it is bitwise the per-point path.
+
+Boundary conditions do not enter: `basis` and the mish depend only on the domain, cell
+count and quadrature, and every BC (periodic included) acts on the coefficients through
+`gammaBC` in the SA step, never in SI.
+"""
+struct _MishBasisWeights
+    first::Vector{Int}       # coefficient index (mi) of the first in-range node, per point
+    nterm::Vector{Int}       # number of in-range nodes (≤ 4), per point
+    w::Array{Float64, 3}     # (4, npoints, 3): weights for derivatives 0, 1, 2
+end
+
+"""
     Spline1D
 
 One-dimensional cubic B-spline object.  Construct via `Spline1D(sp::SplineParameters)`.
@@ -589,6 +613,10 @@ struct Spline1D
     # (its total mass is below the minimum an admissible field can have). Accumulated, not
     # reset; read it to know whether the limiter is silently creating mass.
     _bound_shortfall::Base.RefValue{real}
+    # Basis weights at `mishPoints` for SI / SIx / SIxx, tabulated once per template and
+    # shared like `mishPoints` (see `_MishBasisWeights`). `nothing` only if tabulation was
+    # not possible, in which case the mish transforms take the per-point `basis()` path.
+    _mish_weights::Union{Nothing, _MishBasisWeights}
 end
 
 """
@@ -972,6 +1000,7 @@ struct _SplineTemplate
     p1Factor::Union{BandedCholesky3, DenseSplineFactor}
     mishPoints::Vector{real}
     _sb_matrix::SparseMatrixCSC{real, int}
+    _mish_weights::Union{Nothing, _MishBasisWeights}
 end
 
 const _SPLINE_TEMPLATE_CACHE = Dict{SplineParameters, _SplineTemplate}()
@@ -985,8 +1014,44 @@ function _build_spline_template(sp::SplineParameters)
     p1, p1Factor = calcP1factor(sp, gammaBC)
     mishPoints = calcMishPoints(sp)
     sb_matrix = _build_sb_matrix(sp, qpts, qwts)
+    mish_weights = _build_mish_weights(sp, mishPoints)
     return _SplineTemplate(sp, qpts, qwts, gammaBC, pq, pqFactor, p1, p1Factor,
-                           mishPoints, sb_matrix)
+                           mishPoints, sb_matrix, mish_weights)
+end
+
+# Tabulate the SI weights at `points` (the template's mish), replaying exactly the node
+# search, guard and `basis` calls of the per-point `SItransform(sp, a, points, u, d)`.
+# Returns `nothing` if any point would make that path throw (it never does for a mish,
+# whose points are interior to every cell), so such a spline keeps the per-point path
+# and its error behaviour.
+function _build_mish_weights(sp::SplineParameters, points::Vector{real})
+    n = length(points)
+    first = zeros(Int, n)
+    nterm = zeros(Int, n)
+    w = zeros(Float64, 4, n, 3)
+    try
+        for i in 1:n
+            x = points[i]
+            xm = ceil(int, (x - sp.xmin - (2.0 * sp.DX)) * sp.DXrecip)
+            t = 0
+            for m = xm:(xm + 3)
+                if (m >= -1) && (m <= (sp.num_cells+1))
+                    t += 1
+                    t == 1 && (first[i] = m + 2)
+                    # in-range nodes are consecutive, so node t is coefficient first+t-1
+                    @assert m + 2 == first[i] + t - 1
+                    for d in 0:2
+                        w[t, i, d + 1] = basis(sp, m, x, d)
+                    end
+                end
+            end
+            nterm[i] = t
+        end
+    catch err
+        (err isa DomainError || err isa InexactError) || rethrow()
+        return nothing
+    end
+    return _MishBasisWeights(first, nterm, w)
 end
 
 function _get_spline_template(sp::SplineParameters)
@@ -1023,7 +1088,8 @@ function Spline1D(sp::SplineParameters; lower::Union{Nothing,AbstractVector} = n
                       zeros(real, Minterior),
                       zeros(real, sp.bDim),
                       t._sb_matrix,
-                      real[], real[], Ref(zero(real)))
+                      real[], real[], Ref(zero(real)),
+                      t._mish_weights)
     lower === nothing || set_lower_bound!(spline, lower)
     return spline
 end
@@ -1344,7 +1410,7 @@ of `uMish_input` and writes the physical-space result into the user-provided
 function SIInttransform!(spline::Spline1D, uMish_input::AbstractVector,
                          uInt::AbstractVector, C0::Real = 0.0)
     SIIntcoefficients!(spline, uMish_input)
-    SItransform(spline.params, spline.a, spline.mishPoints, uInt, 0)
+    _si_mish!(spline, uInt, 0)
     @. uInt += C0
     return uInt
 end
@@ -1973,21 +2039,79 @@ function SItransform(sp::SplineParameters, a::AbstractVector{<:Real}, points::Ab
     return u
 end
 
+# SI at the spline's own mish from the tabulated weights (`_MishBasisWeights`). Same
+# terms, same order, same accumulation into 0.0 as the per-point method above, so the
+# result is bitwise identical to it. A `Vector{Float64}` output distinct from `a` cannot
+# alias the coefficients, so the sum is kept in a register; any other output (a view, a
+# different element type) is written through exactly as the per-point method writes it,
+# which preserves its rounding and aliasing behaviour too.
+function _si_mish_weights!(u::Vector{Float64}, a::Vector{Float64},
+                           W::_MishBasisWeights, dslot::Int)
+    first = W.first; nterm = W.nterm; w = W.w
+    @inbounds for i in eachindex(first)
+        f = first[i]
+        acc = 0.0
+        if nterm[i] == 4
+            # every interior point; written out so the compiler need not keep a trip
+            # count, the additions still left to right from 0.0
+            acc += w[1, i, dslot] * a[f]
+            acc += w[2, i, dslot] * a[f + 1]
+            acc += w[3, i, dslot] * a[f + 2]
+            acc += w[4, i, dslot] * a[f + 3]
+        else
+            for t in 1:nterm[i]
+                acc += w[t, i, dslot] * a[f + t - 1]
+            end
+        end
+        u[i] = acc
+    end
+    return u
+end
+
+function _si_mish_weights!(u::AbstractVector, a::Vector{Float64},
+                           W::_MishBasisWeights, dslot::Int)
+    first = W.first; nterm = W.nterm; w = W.w
+    @inbounds for i in eachindex(first)
+        f = first[i]
+        u[i] = 0.0
+        for t in 1:nterm[i]
+            u[i] += w[t, i, dslot] * a[f + t - 1]
+        end
+    end
+    return u
+end
+
+# Inverse transform of `spline.a` at `spline.mishPoints` into `u`, derivative order `d`.
+# Takes the tabulated path when it applies and the per-point method otherwise (no table,
+# an output too short — which must raise the same BoundsError — or the coefficient
+# vector itself as the output).
+@inline function _si_mish!(spline::Spline1D, u::AbstractVector, d::Int)
+    W = spline._mish_weights
+    a = spline.a
+    if W !== nothing && 0 <= d <= 2 && length(a) == spline.params.bDim &&
+            u !== a && checkbounds(Bool, u, 1:length(W.first))
+        return _si_mish_weights!(u, a, W, d + 1)
+    end
+    return SItransform(spline.params, a, spline.mishPoints, u, d)
+end
+
 function SItransform!(spline::Spline1D)
 
     # In-place SI transform
-    u = SItransform(spline.params,spline.a,spline.mishPoints,spline.uMish)
+    u = _si_mish!(spline, spline.uMish, 0)
     return u
 end
 
 function SItransform(spline::Spline1D, u::AbstractVector)
 
-    u = SItransform(spline.params,spline.a,spline.mishPoints,u)
+    u = _si_mish!(spline, u, 0)
     return u
 end
 
+# Explicit points that ARE the mish (identity, not value comparison) take the table.
 function SItransform(spline::Spline1D, points::AbstractVector{<:Real}, u::AbstractVector)
 
+    points === spline.mishPoints && return _si_mish!(spline, u, 0)
     u = SItransform(spline.params,spline.a,points,u)
     return u
 end
@@ -2050,18 +2174,19 @@ All variants delegate to `SItransform(..., derivative=1)`.
 See also: [`SItransform`](@ref), [`SIxxtransform`](@ref)
 """
 function SIxtransform(spline::Spline1D)
-    uprime = SItransform(spline.params,spline.a,spline.mishPoints,1)
+    uprime = _si_mish!(spline, zeros(real, length(spline.mishPoints)), 1)
     return uprime
 end
 
 function SIxtransform(spline::Spline1D, uprime::AbstractVector)
 
-    uprime = SItransform(spline.params,spline.a,spline.mishPoints,uprime,1)
+    uprime = _si_mish!(spline, uprime, 1)
     return uprime
 end
 
 function SIxtransform(spline::Spline1D, points::Vector{real}, uprime::AbstractVector)
 
+    points === spline.mishPoints && return _si_mish!(spline, uprime, 1)
     uprime = SItransform(spline.params,spline.a,points,uprime,1)
     return uprime
 end
@@ -2095,18 +2220,19 @@ All variants delegate to `SItransform(..., derivative=2)`.
 See also: [`SItransform`](@ref), [`SIxtransform`](@ref)
 """
 function SIxxtransform(spline::Spline1D)
-    uprime2 = SItransform(spline.params,spline.a,spline.mishPoints,2)
+    uprime2 = _si_mish!(spline, zeros(real, length(spline.mishPoints)), 2)
     return uprime2
 end
 
 function SIxxtransform(spline::Spline1D, uprime2::AbstractVector)
 
-    uprime2 = SItransform(spline.params,spline.a,spline.mishPoints,uprime2,2)
+    uprime2 = _si_mish!(spline, uprime2, 2)
     return uprime2
 end
 
 function SIxxtransform(spline::Spline1D, points::Vector{real}, uprime2::AbstractVector)
 
+    points === spline.mishPoints && return _si_mish!(spline, uprime2, 2)
     uprime2 = SItransform(spline.params,spline.a,points,uprime2,2)
     return uprime2
 end
