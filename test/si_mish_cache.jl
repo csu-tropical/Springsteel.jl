@@ -108,3 +108,33 @@
     @test (@allocated CB.SIxtransform(s, u)) == 0
     @test (@allocated CB.SIxxtransform(s, u)) == 0
 end
+
+@testset "SI at the mish: weight-table edge cases" begin
+    CB = CubicBSpline
+    sp = CB.SplineParameters(xmin = 0.0, xmax = 1.0, num_cells = 5, mubar = 3,
+                             quadrature = :gauss, BCL = CB.R1T1, BCR = CB.R1T1)
+    s = CB.Spline1D(sp)
+    s.a .= [sin(0.9 * i) + 0.1 * i for i in 1:sp.bDim]
+
+    # A BC the Gamma builder does not recognise has no (rank, rows) entry; GammaBC
+    # itself is what raises for it.
+    @test CB._bc_rank_rows(Dict("not-a-bc" => 0), :left) === nothing
+    @test CB._bc_rank_rows(Dict("not-a-bc" => 0), :right) === nothing
+
+    # A point that makes the per-point path throw (NaN cannot be converted to a node
+    # index) yields no table, so such a spline keeps the per-point path and its errors.
+    @test CB._build_mish_weights(sp, [0.25, NaN]) === nothing
+
+    # Points at and next to the left edge touch fewer than four basis functions. The
+    # tabulated sum over those short rows is bitwise the per-point evaluation.
+    pts = [sp.xmin, sp.xmin + 1.0e-9, sp.xmax - 1.0e-9, sp.xmax]
+    W = CB._build_mish_weights(sp, pts)
+    @test W !== nothing
+    @test any(!=(4), W.nterm)
+    for d in 0:2
+        u = zeros(length(pts))
+        CB._si_mish_weights!(u, s.a, W, d + 1)
+        ref = CB.SItransform(sp, s.a, pts, zeros(length(pts)), d)
+        @test all(reinterpret(UInt64, u) .== reinterpret(UInt64, ref))
+    end
+end

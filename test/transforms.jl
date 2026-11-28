@@ -2931,3 +2931,33 @@
     # SpringsteelGrid Tiling
     # ────────────────────────────────────────────────────────────────────────
 
+
+    @testset "per-grid transform scratch: build, reuse, clear" begin
+        gp = SpringsteelGridParameters(
+            geometry = "RZ",
+            num_cells = 6, iMin = 0.0, iMax = 6.0,
+            vars = Dict("u" => 1),
+            BCL = Dict("u" => CubicBSpline.R0), BCR = Dict("u" => CubicBSpline.R0),
+            BCB = Dict("u" => CubicBSpline.R0), BCT = Dict("u" => CubicBSpline.R0),
+            kMin = 0.0, kMax = 4.0, kDim = 8)
+        grid = createGrid(gp)
+        id = objectid(grid)
+        S = Springsteel._TRANSFORM_SCRATCH
+
+        s1 = Springsteel._scratch(grid)
+        @test haskey(S, id)
+        @test Springsteel._scratch(grid) === s1          # cached, not rebuilt
+
+        # Clearing drops the grid's cached scratch (and any tile-scratch pool) and a
+        # later transform rebuilds it.
+        Springsteel._TILE_SCRATCH_POOL[id] = Any[]
+        @test Springsteel._clear_transform_scratch!(grid) === nothing
+        @test !haskey(S, id)
+        @test !haskey(Springsteel._TILE_SCRATCH_POOL, id)
+        s2 = Springsteel._scratch(grid)
+        @test s2 !== s1
+        @test haskey(S, id)
+        Springsteel._clear_transform_scratch!(grid)
+        # Clearing a grid with nothing cached is a no-op.
+        @test Springsteel._clear_transform_scratch!(grid) === nothing
+    end
