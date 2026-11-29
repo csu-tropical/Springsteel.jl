@@ -26,7 +26,10 @@
 #
 #   RACE-2: tileTransform! is @threads-safe ONLY because ibasis.data[:, v] and
 #            physical[:, v, :] are fully independent per v. Do not share basis
-#            objects across variables without reviewing this invariant.
+#            objects across variables without reviewing this invariant. The 1-D,
+#            RiRk, RRR and RLR methods are threaded over variables (the RiRk/RRR/RLR
+#            ones with per-chunk scratch, `_tileTransform_chunked!`; RLR's shared
+#            rings get per-chunk buffer copies).
 #
 #   RACE-3: splineTransform! reads from SharedArray. The caller must ensure
 #            the shared array is fully populated before any parallel reads begin.
@@ -2342,37 +2345,77 @@ function splineTransform!(sharedSpectral::SharedArray{real}, tile::_RLRGrid)
     return nothing
 end
 
+"""
+    tileTransform!(sharedSpectral, tile::RLR_Grid, physical, spectral) -> Array{Float64}
+
+Field values and all six derivatives (value, ∂r, ∂r², ∂λ, ∂λ², ∂z, ∂z²) on `tile`'s
+gridpoints from the A-coefficients in `spectral`. Variables are processed in parallel on
+the default thread pool, as for RiRk/RRR, with per-chunk copies of the azimuthal ring
+buffers; the output is bitwise the same for any thread count, and the call is serial and
+allocation-free with one thread. The rings `tile.jbasis.data[r, z]` are not written (their
+buffers are scratch for every transform; they no longer hold the last variable's
+coefficients after this call).
+"""
 function tileTransform!(sharedSpectral::SharedArray{real},
                           tile::_RLRGrid,
                           physical::Array{real},
                           spectral::Array{real})
+    return _tileTransform_chunked!(tile, physical, spectral,
+                                   _tile_nchunks(length(tile.params.vars)))
+end
+
+# Variables `vrange` of the RLR tile transform with the chunk scratch `s`.
+#
+# The v1.3.0 algorithm step for step, except that the azimuthal leg runs on the chunk's
+# copies of the ring buffers instead of the rings' own `b`/`a`/`uMish`/`ax`/`_scratch_ax`
+# (the rings are shared by all variables, `jbasis.data[r, z_b]`):
+#   * ring B-coefficients  -> `s.bstore[r][:, z_b]`, filled by the radial leg exactly as
+#     the ring's `b` was (every slot is written before it is read);
+#   * FAtransform!          -> `apply_phasefilter_inverse!` into `s.abuf[r]`, done just
+#     before each inverse FFT of that ring instead of once right after the radial leg. It
+#     is a pure function of b and the ring's phase filter and writes all of `a`, so redoing
+#     it per derivative order changes nothing, and it needs one A buffer per radius instead
+#     of one per (radius, vertical mode);
+#   * FItransform! / FIxtransform / FIxxtransform -> the same FIxcoefficients and `mul!`
+#     with the ring's own HC2R plan on the chunk buffers. `ax` starts as a copy of the
+#     ring's `ax`, because FIxcoefficients leaves the slots it does not write as they
+#     were. This relies on an HC2R execute not altering its input (pinned in the tests);
+#     FFTW.jl refuses a buffer whose size or alignment differs from the plan's.
+# Every radial spline (`ibasis.data[1:3, v]`) and the vertical spline (`kbasis.data[v]`)
+# is per variable, so a chunk owns the variables it is given (RACE-2). One visible
+# difference from v1.3.0: the rings' buffers are no longer written, so after the call they
+# do not hold the last variable's azimuthal coefficients (nothing reads them; every
+# transform writes a ring's buffers before reading them).
+function _rlr_tile_vars!(tile::_RLRGrid, physical::Array{real}, spectral::Array{real},
+                         vrange::UnitRange{Int}, s::_TileScratchRLR)
     kDim_wn = tile.params.iDim + tile.params.patchOffsetL
     kDim    = tile.params.kDim
     b_kDim  = tile.params.b_kDim
     iDim    = tile.params.iDim
     b_iDim  = tile.params.b_iDim
+    offL    = tile.params.patchOffsetL
 
-    splineBuffer    = zeros(Float64, iDim, 3)
-    kspline_scratch = Vector{Float64}(undef, kDim)
+    splineBuffer    = s.splineBuffer
+    scratch_i       = s.scratch_i
+    kspline_scratch = s.kspline_scratch
+    bstore          = s.bstore
+    ringBuffer      = s.ringBuffer
 
-    for v in values(tile.params.vars)
+    for v in vrange
         kspl = tile.kbasis.data[v]
+        isp1 = tile.ibasis.data[1, v]
+        isp2 = tile.ibasis.data[2, v]
+        isp3 = tile.ibasis.data[3, v]
         for dr in 0:2
 
             for z_b in 1:b_kDim
                 r1 = (z_b - 1) * b_iDim * (1 + kDim_wn * 2) + 1
                 r2 = r1 + b_iDim - 1
 
-                tile.ibasis.data[1, v].a .= spectral[r1:r2, v]
-                if dr == 0
-                    splineBuffer[:, 1] .= SItransform!(tile.ibasis.data[1, v])
-                elseif dr == 1
-                    splineBuffer[:, 1] .= SIxtransform(tile.ibasis.data[1, v])
-                else
-                    splineBuffer[:, 1] .= SIxxtransform(tile.ibasis.data[1, v])
-                end
-                for r in 1:iDim
-                    tile.jbasis.data[r, z_b].b[1] = splineBuffer[r, 1]
+                copyto!(isp1.a, view(spectral, r1:r2, v))
+                _rlr_radial_si!(splineBuffer, 1, isp1, dr, scratch_i)
+                @inbounds for r in 1:iDim
+                    bstore[r][1, z_b] = splineBuffer[r, 1]
                 end
 
                 for k in 1:kDim_wn
@@ -2380,46 +2423,30 @@ function tileTransform!(sharedSpectral::SharedArray{real},
                     p1 = r2 + 1 + (p * b_iDim)
                     p2 = p1 + b_iDim - 1
 
-                    tile.ibasis.data[2, v].a .= spectral[p1:p2, v]
-                    if dr == 0
-                        splineBuffer[:, 2] .= SItransform!(tile.ibasis.data[2, v])
-                    elseif dr == 1
-                        splineBuffer[:, 2] .= SIxtransform(tile.ibasis.data[2, v])
-                    else
-                        splineBuffer[:, 2] .= SIxxtransform(tile.ibasis.data[2, v])
-                    end
+                    copyto!(isp2.a, view(spectral, p1:p2, v))
+                    _rlr_radial_si!(splineBuffer, 2, isp2, dr, scratch_i)
 
                     p1 = p2 + 1
                     p2 = p1 + b_iDim - 1
-                    tile.ibasis.data[3, v].a .= spectral[p1:p2, v]
-                    if dr == 0
-                        splineBuffer[:, 3] .= SItransform!(tile.ibasis.data[3, v])
-                    elseif dr == 1
-                        splineBuffer[:, 3] .= SIxtransform(tile.ibasis.data[3, v])
-                    else
-                        splineBuffer[:, 3] .= SIxxtransform(tile.ibasis.data[3, v])
-                    end
+                    copyto!(isp3.a, view(spectral, p1:p2, v))
+                    _rlr_radial_si!(splineBuffer, 3, isp3, dr, scratch_i)
 
-                    for r in 1:iDim
-                        if k <= r + tile.params.patchOffsetL
+                    @inbounds for r in 1:iDim
+                        if k <= r + offL
+                            br = bstore[r]
                             rk = k + 1
-                            ik = tile.jbasis.data[r, z_b].params.bDim - k + 1
-                            tile.jbasis.data[r, z_b].b[rk] = splineBuffer[r, 2]
-                            tile.jbasis.data[r, z_b].b[ik] = splineBuffer[r, 3]
+                            ik = size(br, 1) - k + 1     # the ring's bDim - k + 1
+                            br[rk, z_b] = splineBuffer[r, 2]
+                            br[ik, z_b] = splineBuffer[r, 3]
                         end
                     end
-                end
-
-                for r in 1:iDim
-                    FAtransform!(tile.jbasis.data[r, z_b])
                 end
             end  # for z_b
 
             zi = 1
             for r in 1:iDim
-                ri      = r + tile.params.patchOffsetL
+                ri      = r + offL
                 lpoints = 4 + 4*ri
-                ringBuffer = zeros(Float64, lpoints, b_kDim)
 
                 for dl in 0:2
                     if dr > 0 && dl > 0
@@ -2427,21 +2454,12 @@ function tileTransform!(sharedSpectral::SharedArray{real},
                     end
 
                     for z_b in 1:b_kDim
-                        if dr == 0
-                            if dl == 0
-                                ringBuffer[:, z_b] .= FItransform!(tile.jbasis.data[r, z_b])
-                            elseif dl == 1
-                                ringBuffer[:, z_b] .= FIxtransform(tile.jbasis.data[r, z_b])
-                            else
-                                ringBuffer[:, z_b] .= FIxxtransform(tile.jbasis.data[r, z_b])
-                            end
-                        else
-                            ringBuffer[:, z_b] .= FItransform!(tile.jbasis.data[r, z_b])
-                        end
+                        ring = tile.jbasis.data[r, z_b]
+                        _rlr_ring_inverse!(ringBuffer, z_b, ring, s, r, dr == 0 ? dl : 0)
                     end
 
                     for l in 1:lpoints
-                        for z_b in 1:b_kDim
+                        @inbounds for z_b in 1:b_kDim
                             kspl.b[z_b] = ringBuffer[l, z_b]
                         end
                         SAtransform!(kspl)
@@ -2476,6 +2494,67 @@ function tileTransform!(sharedSpectral::SharedArray{real},
         end  # for dr
     end  # for v
 
+    return physical
+end
+
+# Radial inverse of derivative order `dr` into column `col` of `splineBuffer`. Order 0 runs
+# `SItransform!` (as v1.3.0, which leaves the result in `isp.uMish`); orders 1 and 2 the
+# in-place SIx/SIxx into `scratch` (v1.3.0 used the allocating forms: same values).
+@inline function _rlr_radial_si!(splineBuffer::Matrix{real}, col::Int, isp::Spline1D,
+                                 dr::Int, scratch::Vector{real})
+    if dr == 0
+        u = SItransform!(isp)
+    elseif dr == 1
+        u = SIxtransform(isp, scratch)
+    else
+        u = SIxxtransform(isp, scratch)
+    end
+    @inbounds for r in eachindex(u)
+        splineBuffer[r, col] = u[r]
+    end
+    return splineBuffer
+end
+
+# Azimuthal inverse (derivative order `dl`) of the ring at radius `r`, vertical mode `col`:
+# FAtransform! from the chunk's B-coefficients, then the FItransform! / FIxtransform /
+# FIxxtransform sequence of v1.3.0, on the chunk's buffers for radius `r`, into column
+# `col` of `ringBuffer`.
+function _rlr_ring_inverse!(ringBuffer::Matrix{real}, col::Int, ring::Fourier.Fourier1D,
+                            s::_TileScratchRLR, r::Int, dl::Int)
+    a   = s.abuf[r]
+    out = s.outbuf[r]
+    Fourier.apply_phasefilter_inverse!(a, view(s.bstore[r], :, col), ring.phasefilter)
+    if dl == 0
+        mul!(out, ring.ifftPlan, a)
+    else
+        ax = s.axbuf[r]
+        copyto!(ax, ring.ax)
+        Fourier.FIxcoefficients(ring.params, a, ax)
+        if dl == 2
+            scr = s.scrbuf[r]
+            copyto!(scr, ax)
+            Fourier.FIxcoefficients(ring.params, scr, ax)
+        end
+        mul!(out, ring.ifftPlan, ax)
+    end
+    @inbounds for l in eachindex(out)
+        ringBuffer[l, col] = out[l]
+    end
+    return ringBuffer
+end
+
+function _tileTransform_chunked!(tile::_RLRGrid, physical::Array{real},
+                                 spectral::Array{real}, nchunks::Int)
+    nvars = length(tile.params.vars)
+    nch = clamp(nchunks, 1, max(nvars, 1))
+    pool = _tile_scratch_pool(tile, nch)
+    if nch == 1
+        _rlr_tile_vars!(tile, physical, spectral, 1:nvars, pool[1])
+    else
+        Threads.@threads :dynamic for c in 1:nch
+            _rlr_tile_vars!(tile, physical, spectral, _chunk_range(nvars, nch, c), pool[c])
+        end
+    end
     return physical
 end
 
@@ -2975,21 +3054,33 @@ RiRk (spline-i × spline-k) analog of the RZ [`tileTransform!`](@ref): the
 i-direction inverse transform is identical, while the k-direction uses cubic
 B-spline transforms (`SAtransform!`/`SItransform!`/`SIxtransform`/`SIxxtransform`)
 instead of Chebyshev. Populates all five derivative slots (value, ∂i, ∂i², ∂k, ∂k²).
+
+Variables are processed in parallel on the default thread pool (one contiguous
+chunk of variables per thread, at most one chunk per variable); each variable's
+arithmetic does not depend on the split, so the output is bitwise the same for any
+thread count. With one thread (or one variable) the call is serial and allocation-free.
 """
 function tileTransform!(sharedSpectral::SharedArray{real},
                           tile::_2DCartesianRiRk,
                           physical::Array{real},
                           spectral::Array{real})
+    return _tileTransform_chunked!(tile, physical, spectral,
+                                   _tile_nchunks(length(tile.params.vars)))
+end
+
+# Variables `vrange` of the RiRk tile transform, using the given scratch. Each variable
+# touches only its own splines (`ibasis.data[:, v]`, `kbasis.data[v]`) and its own slice
+# `physical[:, v, :]`, and the scratch is fully written before it is read, so any split of
+# the variables gives bitwise the same result as the serial loop (RACE-2).
+function _rirk_tile_vars!(tile::_2DCartesianRiRk, physical::Array{real},
+                          spectral::Array{real}, vrange::UnitRange{Int},
+                          splineBuffer::Matrix{real}, spline_scratch::Vector{real})
     iDim   = tile.params.iDim
     kDim   = tile.params.kDim
     b_iDim = tile.params.b_iDim
     b_kDim = tile.params.b_kDim
-    nvars  = length(tile.params.vars)
-    s = _scratch(tile)
-    splineBuffer   = s.splineBuffer
-    spline_scratch = s.spline_scratch
 
-    for v in 1:nvars
+    for v in vrange
         for dr in 0:2
             # i-direction inverse transform per vertical-spline-mode block
             for z in 1:b_kDim
@@ -3048,6 +3139,24 @@ function tileTransform!(sharedSpectral::SharedArray{real},
                     copyto!(view(physical, z1:z2, v, 3), kcol.uMish)
                 end
             end
+        end
+    end
+    return physical
+end
+
+function _tileTransform_chunked!(tile::_2DCartesianRiRk, physical::Array{real},
+                                 spectral::Array{real}, nchunks::Int)
+    nvars = length(tile.params.vars)
+    nch = clamp(nchunks, 1, max(nvars, 1))
+    if nch == 1
+        s = _scratch(tile)
+        _rirk_tile_vars!(tile, physical, spectral, 1:nvars, s.splineBuffer, s.spline_scratch)
+    else
+        pool = _tile_scratch_pool(tile, nch)
+        Threads.@threads :dynamic for c in 1:nch
+            sc = pool[c]
+            _rirk_tile_vars!(tile, physical, spectral, _chunk_range(nvars, nch, c),
+                             sc.splineBuffer, sc.spline_scratch)
         end
     end
     return physical
@@ -3174,18 +3283,28 @@ A-coefficients in `spectral` (populated by [`splineTransform!`](@ref)). This is 
 [`gridTransform`](@ref) with its first step reading the A-coefficients directly (no
 `SAtransform!`); the j and k legs are identical, so the seven slots follow the same
 convention (value, ∂i, ∂i², ∂j, ∂j², ∂k, ∂k²).
+
+Threaded over variables exactly as the RiRk method: bitwise independent of the thread
+count, serial and allocation-free with one thread.
 """
 function tileTransform!(sharedSpectral::SharedArray{real},
                         tile::_3DCartesianRRR,
                         physical::Array{real},
                         spectral::Array{real})
+    return _tileTransform_chunked!(tile, physical, spectral,
+                                   _tile_nchunks(length(tile.params.vars)))
+end
+
+# Variables `vrange` of the RRR tile transform with the scratch `s` (a `_ScratchRRR` or
+# `_TileScratchRRR`). Per-variable independent, as `_rirk_tile_vars!`.
+function _rrr_tile_vars!(tile::_3DCartesianRRR, physical::Array{real},
+                         spectral::Array{real}, vrange::UnitRange{Int}, s)
     iDim   = tile.params.iDim
     jDim   = tile.params.jDim
     kDim   = tile.params.kDim
     b_iDim = tile.params.b_iDim
     b_jDim = tile.params.b_jDim
     b_kDim = tile.params.b_kDim
-    s = _scratch(tile)
     splineBuffer_r     = s.splineBuffer_r
     splineBuffer_l     = s.splineBuffer_l
     splineBuffer_l_1st = s.splineBuffer_l_1st
@@ -3193,7 +3312,7 @@ function tileTransform!(sharedSpectral::SharedArray{real},
     scratch_i          = s.scratch_i
     scratch_j          = s.scratch_j
 
-    for v in 1:length(tile.params.vars)
+    for v in vrange
         for dr in 0:2
             # i-direction inverse transform from the A-coefficients
             for z in 1:b_kDim
@@ -3281,6 +3400,21 @@ function tileTransform!(sharedSpectral::SharedArray{real},
                     end
                 end
             end
+        end
+    end
+    return physical
+end
+
+function _tileTransform_chunked!(tile::_3DCartesianRRR, physical::Array{real},
+                                 spectral::Array{real}, nchunks::Int)
+    nvars = length(tile.params.vars)
+    nch = clamp(nchunks, 1, max(nvars, 1))
+    if nch == 1
+        _rrr_tile_vars!(tile, physical, spectral, 1:nvars, _scratch(tile))
+    else
+        pool = _tile_scratch_pool(tile, nch)
+        Threads.@threads :dynamic for c in 1:nch
+            _rrr_tile_vars!(tile, physical, spectral, _chunk_range(nvars, nch, c), pool[c])
         end
     end
     return physical
