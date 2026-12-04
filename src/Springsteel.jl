@@ -600,6 +600,11 @@ Base.@kwdef struct SpringsteelGridParameters
     i_regular_out::int = 0
     j_regular_out::int = 0
     k_regular_out::int = 0
+    # Metric weight of the i-direction spline fit (`CubicBSpline.SplineParameters.weight`):
+    # `:none` (default) or `:radial`, which reads the i coordinate as a radius and fits in the
+    # cylindrical metric so the transform preserves ∫ f r dr (an axisymmetric r-z cylinder on
+    # an R, RZ or RiRk grid). Every other geometry refuses a non-default value at createGrid.
+    i_weight::Symbol = :none
 end
 
 # Deprecated alias for SpringsteelGridParameters. Kept for one release

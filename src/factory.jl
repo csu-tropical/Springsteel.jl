@@ -404,7 +404,8 @@ function _update_gp(gp::SpringsteelGridParameters;
         tile_num       = gp.tile_num,
         i_regular_out  = i_regular_out,
         j_regular_out  = j_regular_out,
-        k_regular_out  = k_regular_out)
+        k_regular_out  = k_regular_out,
+        i_weight       = gp.i_weight)
 end
 
 # Resolve the regular-output sizing sentinels (0 = auto) to geometry-aware
@@ -669,7 +670,8 @@ function _create_cartesian_1d(gp::SpringsteelGridParameters)
             quadrature = gp.quadrature,
             l_q       = var_l_q,
             BCL       = _get_spline_bc(gp.BCL, key),
-            BCR       = _get_spline_bc(gp.BCR, key)))
+            BCR       = _get_spline_bc(gp.BCR, key),
+            weight    = gp.i_weight))
     end
     return grid
 end
@@ -705,7 +707,8 @@ function _create_cartesian_2d_rz(gp::SpringsteelGridParameters)
                 quadrature = gp.quadrature,
                 l_q       = var_l_q,
                 BCL       = _get_spline_bc(gp.BCL, key),
-                BCR       = _get_spline_bc(gp.BCR, key)))
+                BCR       = _get_spline_bc(gp.BCR, key),
+                weight    = gp.i_weight))
         end
         grid.kbasis.data[v] = Chebyshev1D(ChebyshevParameters(
             zmin = gp.kMin,
@@ -767,7 +770,8 @@ function _create_cartesian_2d_rirk(gp::SpringsteelGridParameters)
                     quadrature = gp.quadrature,
                     l_q       = var_l_q,
                     BCL       = _get_spline_bc(gp.BCL, key),
-                    BCR       = _get_spline_bc(gp.BCR, key));
+                    BCR       = _get_spline_bc(gp.BCR, key),
+                    weight    = gp.i_weight);
                 lower = i_lower)
         end
         grid.kbasis.data[v] = Spline1D(SplineParameters(
@@ -1521,6 +1525,12 @@ function createGrid(gp::SpringsteelGridParameters)
     gp_final = compute_derived_params(gp)
     geom     = _normalize_geometry(gp_final.geometry)
     _validate_spline_filter(gp_final.spline_filter, gp_final)
+    if gp_final.i_weight !== :none && !(geom in ("R", "Spline1D", "RZ", "RiRk"))
+        throw(ArgumentError(
+            "i_weight = $(repr(gp_final.i_weight)) is supported on the R, RZ and RiRk grids only " *
+            "(an axisymmetric cylinder read off a Cartesian spline-i grid); got geometry " *
+            "$(repr(gp_final.geometry)). The cylindrical grids' radial weighting is not implemented."))
+    end
 
     # ── Spline-based ─────────────────────────────────────────────────────────────
     if geom in ("R", "Spline1D")
@@ -1650,6 +1660,7 @@ function _subgrid_for_solution(grid::SpringsteelGrid, var_names::Vector{String})
         i_regular_out  = p.i_regular_out,
         j_regular_out  = p.j_regular_out,
         k_regular_out  = p.k_regular_out,
+        i_weight       = p.i_weight,
     )
 
     return createGrid(new_p)

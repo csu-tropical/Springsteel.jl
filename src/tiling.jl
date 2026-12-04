@@ -94,7 +94,8 @@ function _create_tile_from_patch(patch::SpringsteelGrid,
         # patches (patchOffsetL == 0) this reduces to the previous derivation.
         patchOffsetL   = patch.params.patchOffsetL +
                          (spectralIndexL - 1) * patch.params.mubar,
-        tile_num       = tile_num)
+        tile_num       = tile_num,
+        i_weight       = patch.params.i_weight)
     return createGrid(tile_gp)
 end
 
@@ -3584,7 +3585,8 @@ function calcTileSizes(patch::_2DCartesianRR, tile_spec::NamedTuple)
                 mubar          = patch.params.mubar,
                 quadrature     = patch.params.quadrature,
                 spectralIndexL = siL_i[ti],
-                tile_num       = t)
+                tile_num       = t,
+                i_weight       = patch.params.i_weight)
             tiles[t] = createGrid(tile_gp)
             t += 1
         end
@@ -3699,7 +3701,8 @@ function calcTileSizes(patch::_3DCartesianRRR, tile_spec::NamedTuple)
                     mubar          = patch.params.mubar,
                     quadrature     = patch.params.quadrature,
                     spectralIndexL = siL_i[ti],
-                    tile_num       = t)
+                    tile_num       = t,
+                    i_weight       = patch.params.i_weight)
                 tiles[t] = createGrid(tile_gp)
                 t += 1
             end

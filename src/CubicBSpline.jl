@@ -243,6 +243,17 @@ Immutable parameter struct (using `@kwdef`) for a 1D cubic B-spline basis.
 - `DXrecip::Float64`: Reciprocal of `DX`, precomputed for efficiency
 - `bDim::Int64`: Number of spectral coefficients, computed as `num_cells + 3`
 - `mishDim::Int64`: Total physical (mish) gridpoints, computed as `num_cells * mubar`
+- `weight::Symbol`: Metric weight `w(x)` of the least-squares fit (default `:none`, `w ≡ 1`).
+  `:radial` reads `x` as a radius (`xmin ≥ 0`) and fits in the cylindrical metric, `w(x) = x`:
+  the transform minimises ``\\sum_g W_g w_g (u_g - f_g)^2 + \\varepsilon_q \\int w\\,(u^{(3)})^2 dx``,
+  so its normal equations with the test function ``\\psi = 1`` (in the space under R0, R1T1,
+  R1T2) preserve the weighted quadrature integral ``\\sum_g W_g x_g f_g = \\int f\\, r\\, dr``
+  exactly -- the mass of an axisymmetric field. Unweighted, that would need ``\\psi = x`` in the
+  space, which a zero-gradient (R1T1) end excludes. The weight enters the SB projection and the
+  `(P + Q)` Gram matrix (so the R3X/R1T1X `ahat` path and the positivity limiter, whose mass
+  weights are the basis integrals, are weighted consistently) and nothing else: the SI
+  evaluation is unchanged, and the integration operator (`P⁽¹⁾`, `SBxtransform`, `SIInt*`) stays
+  unweighted, a separate projection of its own. Periodic BCs are refused with `:radial`.
 
 # Example
 ```julia
@@ -277,12 +288,13 @@ Base.@kwdef struct SplineParameters
     DXrecip::real = 1.0/DX
     bDim::int = num_cells + 3
     mishDim::int = num_cells * mubar
+    weight::Symbol = :none
 end
 
 function Base.:(==)(a::SplineParameters, b::SplineParameters)
     a.xmin == b.xmin && a.xmax == b.xmax && a.num_cells == b.num_cells &&
     a.mubar == b.mubar && a.quadrature == b.quadrature && a.l_q == b.l_q &&
-    a.BCL == b.BCL && a.BCR == b.BCR
+    a.BCL == b.BCL && a.BCR == b.BCR && a.weight == b.weight
 end
 
 function Base.hash(sp::SplineParameters, h::UInt)
@@ -290,6 +302,8 @@ function Base.hash(sp::SplineParameters, h::UInt)
     for f in (sp.xmin, sp.xmax, sp.num_cells, sp.mubar, sp.quadrature, sp.l_q, sp.BCL, sp.BCR)
         h = hash(f, h)
     end
+    # the default weight leaves the hash of every existing parameter set unchanged
+    sp.weight === :none || (h = hash(sp.weight, h))
     return h
 end
 
@@ -306,8 +320,23 @@ function _validate_spline_params(sp::SplineParameters)
             "Gauss-Legendre tables only available for mubar 1–$(_MAX_GAUSS_MUBAR), got $(sp.mubar). " *
             "Use quadrature=:regular for larger mubar."))
     end
+    if sp.weight ∉ (:none, :radial)
+        throw(ArgumentError("Unknown spline weight: $(sp.weight). Use :none or :radial."))
+    end
+    if sp.weight === :radial
+        sp.xmin < 0.0 && throw(ArgumentError(
+            "weight = :radial reads x as a radius and needs xmin ≥ 0, got xmin = $(sp.xmin)"))
+        (sp.BCL == PERIODIC || sp.BCR == PERIODIC) && throw(ArgumentError(
+            "weight = :radial is refused with PERIODIC boundary conditions (a radius is not periodic)"))
+    end
     _validate_bc_cell_count(sp)
 end
+
+# The quadrature factor of the mish/quadrature point `x` with Gauss weight `qw`: `DX·qw` for the
+# unweighted fit (the exact expression the transforms always used, so `:none` is bitwise the old
+# transform) and `DX·qw·x` for the cylindrical-metric fit.
+@inline _wq(sp::SplineParameters, qw, x) =
+    sp.weight === :radial ? (sp.DX * qw) * x : sp.DX * qw
 
 # Rank of a cubic-spline BC (coefficients it slaves) and the number of free-coefficient rows
 # of Γ its slaved coefficients are written in, as built by `GammaBC` / `calcGammaBC`:
@@ -865,8 +894,9 @@ function calcPQfactor(sp::SplineParameters, gammaBC::AbstractMatrix{real})
                     qm1 = basis(sp, m1, x, 3)
                     pm2 = basis(sp, m2, x, 0)
                     qm2 = basis(sp, m2, x, 3)
-                    P[mi1,mi2] += sp.DX * qwts[mu] * pm1 * pm2
-                    Q[mi1,mi2] += sp.DX * qwts[mu] * eps_q * qm1 * qm2
+                    wq = _wq(sp, qwts[mu], x)
+                    P[mi1,mi2] += wq * pm1 * pm2
+                    Q[mi1,mi2] += wq * eps_q * qm1 * qm2
                 end
             end
         end
@@ -1159,7 +1189,7 @@ function _build_sb_matrix(sp::SplineParameters, qpts::Vector{real}, qwts::Vector
                 i  = mu + (sp.mubar * mc)
                 x  = sp.xmin + mc * sp.DX + qpts[mu] * sp.DX
                 bm = basis(sp, m, x, 0)
-                v  = sp.DX * qwts[mu] * bm
+                v  = _wq(sp, qwts[mu], x) * bm
                 if v != 0.0
                     push!(rows, mi)
                     push!(cols, i)
@@ -1231,7 +1261,7 @@ function SBtransform(sp::SplineParameters, uMish::Vector{real})
                 i = mu + (sp.mubar * mc)
                 x = sp.xmin + mc * sp.DX + qpts[mu] * sp.DX
                 bm = basis(sp, m, x, 0)
-                b[mi] += sp.DX * qwts[mu] * bm * uMish[i]
+                b[mi] += _wq(sp, qwts[mu], x) * bm * uMish[i]
             end
         end
     end
@@ -1614,7 +1644,8 @@ end
 """
     basis_integrals(spline) -> Vector{Float64}
 
-Exact integrals `wᵢ = ∫Bᵢ dx` of every basis function over the spline's domain.
+Exact integrals `wᵢ = ∫Bᵢ dx` of every basis function over the spline's domain (`∫Bᵢ x dx`
+under `weight = :radial`, the cylindrical mass weights, so the limiter conserves `∫f r dr`).
 
 Read straight off the SB projection matrix: `_sb_matrix[i, j] = DX·qw·Bᵢ(xⱼ)`, so the row sum
 is the Gauss quadrature of `Bᵢ` on the mish — exact, because Gauss with `mubar ≥ 2` integrates
