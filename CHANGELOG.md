@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-04
+
+### Added
+
+- **Radially weighted Galerkin spline transform: `SplineParameters.weight` and
+  `SpringsteelGridParameters.i_weight`** (`:none`, the default, or `:radial`). `:radial`
+  reads the spline coordinate as a radius and fits in the cylindrical metric, minimising
+  `Σ W r (u − f)² + ε_q ∫ r (u‴)² dr`, so with the test function `ψ = 1` (in the space
+  under R0, R1T1, R1T2) the transform preserves `∫ f r dr` exactly. Unweighted, that
+  needs `ψ = r` in the space, which a zero-gradient (R1T1) axis or wall removes: the old
+  fit did not conserve the mass of a cylinder. The weight enters the SB projection and the
+  `(P + Q)` Gram (so the R3X/R1T1X `ahat` path and the positivity limiter's mass weights
+  follow); the evaluation and the integration operators are unchanged.
+  `i_weight` is accepted on the R, RZ and RiRk grids (an axisymmetric cylinder read off a
+  Cartesian spline-i grid) and on the Fourier-azimuth cylinders RL, RLZ and RLR, where
+  every radial spline takes it: wavenumber 0 and the cosine and sine parts of every `k`.
+  By ring Parseval the fit in the cylindrical metric decouples into one radial fit per
+  wavenumber and part with the same weight, so the refit is one projection, self-adjoint
+  in `Σ W r (2π/N) f g`; wavenumber 0 carries `∫ f r dr dλ`. It is carried by tiles,
+  `_update_gp` and sub-grids. The spherical and the Cartesian 2-D/3-D spline grids refuse
+  it, as do periodic BCs and `xmin < 0`. `:none` is bitwise the old transform on every
+  grid, and its parameter hash is unchanged.
+
 ## [1.3.1] - 2026-11-28
 
 ### Changed
@@ -698,7 +721,8 @@ mixed CubicBSpline / Fourier / Chebyshev bases, the solver framework, grid-to-gr
 interpolation, spectral filtering, multi-patch grid connections, basis-template
 caching, and grid relocation. See the Git tag history for releases prior to 1.1.0.
 
-[Unreleased]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.3.1...HEAD
+[Unreleased]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.1.0...v1.2.0
