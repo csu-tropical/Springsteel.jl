@@ -946,6 +946,33 @@ function _fill_fourier_rings_sph!(rings_arr, gp::SpringsteelGridParameters, mish
     end
 end
 
+# ── Metric weight of the i-direction spline fit (`SpringsteelGridParameters.i_weight`) ──────
+#
+# A weight is a property of the i basis' METRIC, `SplineParameters.weight` (w(x) in the fit
+# Σ W w (u − f)² + ε_q ∫ w (u‴)²), so a grid only decides whether its i coordinate IS that
+# metric's coordinate. `:radial` (w = x) is the cylindrical radius: an axisymmetric cylinder read
+# off a Cartesian spline-i grid (R, RZ, RiRk) and the Fourier-azimuth cylinders (RL, RLZ, RLR).
+# On the latter EVERY radial spline takes it -- wavenumber 0 and the cosine and sine parts of every
+# k: by ring Parseval (the ring coefficients are amplitudes, independent of the ring's point
+# count) the least-squares fit in the cylindrical metric Σ W r (2π/N) (u − f)² decouples exactly
+# into one radial fit per wavenumber and part, all with the weight r, so the refit is one
+# projection self-adjoint in that metric. Only wavenumber 0 carries ∫ f r dr dλ. The spherical
+# grids' i coordinate is a latitude, whose metric is a different weight (not implemented), and
+# the Cartesian 2-D/3-D spline grids have no radius: both refuse every weight but `:none`.
+# Adding a geometry or a weight is one entry here plus the weight's `_wq` in CubicBSpline.
+const _I_WEIGHT_GEOMETRIES = Dict{Symbol,NTuple{7,String}}(
+    :radial => ("R", "Spline1D", "RZ", "RiRk", "RL", "RLZ", "RLR"))
+
+function _validate_i_weight(w::Symbol, geom::String, geometry)
+    w === :none && return nothing
+    haskey(_I_WEIGHT_GEOMETRIES, w) || throw(ArgumentError(
+        "Unknown i_weight $(repr(w)). Use :none or one of $(sort(collect(keys(_I_WEIGHT_GEOMETRIES))))."))
+    geom in _I_WEIGHT_GEOMETRIES[w] || throw(ArgumentError(
+        "i_weight = $(repr(w)) is supported on the $(join(_I_WEIGHT_GEOMETRIES[w], ", ")) grids " *
+        "only (their i coordinate is a cylindrical radius); got geometry $(repr(geometry))."))
+    return nothing
+end
+
 # 2D Cylindrical Spline×Fourier (RL)
 function _create_cylindrical_2d_rl(gp::SpringsteelGridParameters)
     nvars   = length(values(gp.vars))
@@ -980,7 +1007,8 @@ function _create_cylindrical_2d_rl(gp::SpringsteelGridParameters)
                 quadrature = gp.quadrature,
                 l_q       = var_l_q,
                 BCL       = _get_spline_bc(gp.BCL, key),
-                BCR       = _get_spline_bc(gp.BCR, key)))
+                BCR       = _get_spline_bc(gp.BCR, key),
+                weight    = gp.i_weight))
         end
         var_kmax = get(gp.max_wavenumber, key, get(gp.max_wavenumber, "default", -1))
         _fill_fourier_rings_cyl!(grid.jbasis.data, gp, var_kmax, v)
@@ -1021,7 +1049,8 @@ function _create_cylindrical_3d_rlz(gp::SpringsteelGridParameters)
                 quadrature = gp.quadrature,
                 l_q       = var_l_q,
                 BCL       = _get_spline_bc(gp.BCL, key),
-                BCR       = _get_spline_bc(gp.BCR, key)))
+                BCR       = _get_spline_bc(gp.BCR, key),
+                weight    = gp.i_weight))
         end
         grid.kbasis.data[v] = Chebyshev1D(ChebyshevParameters(
             zmin = gp.kMin,
@@ -1176,7 +1205,8 @@ function _create_cylindrical_3d_rlr(gp::SpringsteelGridParameters)
                 quadrature = gp.quadrature,
                 l_q       = var_l_q,
                 BCL       = _get_spline_bc(gp.BCL, key),
-                BCR       = _get_spline_bc(gp.BCR, key)))
+                BCR       = _get_spline_bc(gp.BCR, key),
+                weight    = gp.i_weight))
         end
         grid.kbasis.data[v] = Spline1D(SplineParameters(
             xmin      = gp.kMin,
@@ -1525,12 +1555,7 @@ function createGrid(gp::SpringsteelGridParameters)
     gp_final = compute_derived_params(gp)
     geom     = _normalize_geometry(gp_final.geometry)
     _validate_spline_filter(gp_final.spline_filter, gp_final)
-    if gp_final.i_weight !== :none && !(geom in ("R", "Spline1D", "RZ", "RiRk"))
-        throw(ArgumentError(
-            "i_weight = $(repr(gp_final.i_weight)) is supported on the R, RZ and RiRk grids only " *
-            "(an axisymmetric cylinder read off a Cartesian spline-i grid); got geometry " *
-            "$(repr(gp_final.geometry)). The cylindrical grids' radial weighting is not implemented."))
-    end
+    _validate_i_weight(gp_final.i_weight, geom, gp_final.geometry)
 
     # ── Spline-based ─────────────────────────────────────────────────────────────
     if geom in ("R", "Spline1D")
