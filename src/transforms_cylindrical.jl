@@ -930,8 +930,11 @@ returning field values and all five derivatives.
 **Algorithm**: Evaluates each Fourier-wavenumber radial spline at `r_pts` once (the
 ``a_k(r)`` amplitudes), then reconstructs the field via the Fourier series at every
 `(r, λ)` pair.  The FFTW R2HC convention stores k≥1 cosine/sine amplitudes at half
-their physical-space value, so the reconstruction multiplies k≥1 terms by 2:
-``f(r,λ) = a_0(r) + 2\\sum_k [a^c_k(r)\\cos(kλ) + a^s_k(r)\\sin(kλ)]``.
+their physical-space value, and its "imaginary" slot holds ``\\mathrm{Im}\\,X_k`` of
+``X_k = \\sum_j x_j e^{-ikλ_j}``, i.e. MINUS the sine amplitude, so the reconstruction is
+``f(r,λ) = a_0(r) + 2\\sum_k [a^c_k(r)\\cos(kλ) - a^s_k(r)\\sin(kλ)]``
+(as in `evaluate_unstructured` and the ring inverse; before v1.4.0 this used `+`, which
+mirrored every odd-in-λ component).
 Cost: `O(kDim × n_r)` spline evaluations plus `O(n_r × n_λ × kDim)`
 floating-point operations.
 
@@ -1005,7 +1008,8 @@ function regularGridTransform(grid::_RLGrid, r_pts::AbstractVector{Float64}, λ_
         # NOTE: Fourier B-coefficients from FBtransform use FFTW R2HC convention
         # where k≥1 cosine/sine amplitudes are stored at half their physical-space
         # amplitude (the inverse FFT in FItransform handles this automatically, but
-        # this analytical reconstruction must multiply k≥1 terms by 2).
+        # this analytical reconstruction must multiply k≥1 terms by 2), and the
+        # "imaginary" slot holds the NEGATIVE sine amplitude: synthesis subtracts it.
         idx = 1
         for i in 1:n_r
             for j in 1:n_λ
@@ -1018,11 +1022,11 @@ function regularGridTransform(grid::_RLGrid, r_pts::AbstractVector{Float64}, λ_
                 for k in 1:kDim
                     ck   = cos(k * λ);  sk = sin(k * λ)
                     rc   = ak[i, 2k];   rs = ak[i, 2k + 1]
-                    f   += 2.0 * (rc * ck + rs * sk)
-                    fr  += 2.0 * (ak_r[i, 2k] * ck + ak_r[i, 2k + 1] * sk)
-                    frr += 2.0 * (ak_rr[i, 2k] * ck + ak_rr[i, 2k + 1] * sk)
-                    fλ  += 2.0 * k * (-rc * sk + rs * ck)
-                    fλλ -= 2.0 * k^2 * (rc * ck + rs * sk)
+                    f   += 2.0 * (rc * ck - rs * sk)
+                    fr  += 2.0 * (ak_r[i, 2k] * ck - ak_r[i, 2k + 1] * sk)
+                    frr += 2.0 * (ak_rr[i, 2k] * ck - ak_rr[i, 2k + 1] * sk)
+                    fλ  -= 2.0 * k * (rc * sk + rs * ck)
+                    fλλ -= 2.0 * k^2 * (rc * ck - rs * sk)
                 end
                 physical[idx, v, 1] = f
                 physical[idx, v, 2] = fr
@@ -1262,11 +1266,11 @@ function regularGridTransform(grid::_RLZGrid, r_pts::AbstractVector{Float64},
                                 rs = spline_vals[ri, z_b, 2k + 1]
                                 ck = cos(k * λ);  sk = sin(k * λ)
                                 if dl == 0
-                                    val += 2.0 * (rc * ck + rs * sk)
+                                    val += 2.0 * (rc * ck - rs * sk)
                                 elseif dl == 1
-                                    val += 2.0 * k * (-rc * sk + rs * ck)
+                                    val -= 2.0 * k * (rc * sk + rs * ck)
                                 else
-                                    val -= 2.0 * k^2 * (rc * ck + rs * sk)
+                                    val -= 2.0 * k^2 * (rc * ck - rs * sk)
                                 end
                             end
                             fourier_b[ri, j, z_b] = val
@@ -1736,11 +1740,11 @@ function regularGridTransform(grid::_RLRGrid, r_pts::AbstractVector{Float64},
                                 rs = spline_vals[ri, z_b, 2k + 1]
                                 ck = cos(k * λ);  sk = sin(k * λ)
                                 if dl == 0
-                                    val += 2.0 * (rc * ck + rs * sk)
+                                    val += 2.0 * (rc * ck - rs * sk)
                                 elseif dl == 1
-                                    val += 2.0 * k * (-rc * sk + rs * ck)
+                                    val -= 2.0 * k * (rc * sk + rs * ck)
                                 else
-                                    val -= 2.0 * k^2 * (rc * ck + rs * sk)
+                                    val -= 2.0 * k^2 * (rc * ck - rs * sk)
                                 end
                             end
                             fourier_b[ri, j, z_b] = val

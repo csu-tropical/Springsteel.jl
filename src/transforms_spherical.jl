@@ -938,11 +938,11 @@ function regularGridTransform(grid::_SLGrid, θ_pts::AbstractVector{Float64}, λ
                 for k in 1:kDim
                     ck   = cos(k * λ);  sk = sin(k * λ)
                     rc   = ak[i, 2k];   rs = ak[i, 2k + 1]
-                    f   += 2.0 * (rc * ck + rs * sk)
-                    fr  += 2.0 * (ak_r[i, 2k] * ck + ak_r[i, 2k + 1] * sk)
-                    frr += 2.0 * (ak_rr[i, 2k] * ck + ak_rr[i, 2k + 1] * sk)
-                    fλ  += 2.0 * k * (-rc * sk + rs * ck)
-                    fλλ -= 2.0 * k^2 * (rc * ck + rs * sk)
+                    f   += 2.0 * (rc * ck - rs * sk)
+                    fr  += 2.0 * (ak_r[i, 2k] * ck - ak_r[i, 2k + 1] * sk)
+                    frr += 2.0 * (ak_rr[i, 2k] * ck - ak_rr[i, 2k + 1] * sk)
+                    fλ  -= 2.0 * k * (rc * sk + rs * ck)
+                    fλλ -= 2.0 * k^2 * (rc * ck - rs * sk)
                 end
                 physical[idx, v, 1] = f
                 physical[idx, v, 2] = fr
@@ -1106,11 +1106,11 @@ function regularGridTransform(grid::_SLZGrid, θ_pts::AbstractVector{Float64},
                                 rs = spline_vals[ti, z_b, 2k + 1]
                                 ck = cos(k * λ);  sk = sin(k * λ)
                                 if dl == 0
-                                    val += 2.0 * (rc * ck + rs * sk)
+                                    val += 2.0 * (rc * ck - rs * sk)
                                 elseif dl == 1
-                                    val += 2.0 * k * (-rc * sk + rs * ck)
+                                    val -= 2.0 * k * (rc * sk + rs * ck)
                                 else
-                                    val -= 2.0 * k^2 * (rc * ck + rs * sk)
+                                    val -= 2.0 * k^2 * (rc * ck - rs * sk)
                                 end
                             end
                             fourier_b[ti, j, z_b] = val
@@ -1581,11 +1581,11 @@ function regularGridTransform(grid::_SLRGrid, θ_pts::AbstractVector{Float64},
                                 rs = spline_vals[ti, z_b, 2k + 1]
                                 ck = cos(k * λ);  sk = sin(k * λ)
                                 if dl == 0
-                                    val += 2.0 * (rc * ck + rs * sk)
+                                    val += 2.0 * (rc * ck - rs * sk)
                                 elseif dl == 1
-                                    val += 2.0 * k * (-rc * sk + rs * ck)
+                                    val -= 2.0 * k * (rc * sk + rs * ck)
                                 else
-                                    val -= 2.0 * k^2 * (rc * ck + rs * sk)
+                                    val -= 2.0 * k^2 * (rc * ck - rs * sk)
                                 end
                             end
                             fourier_b[ti, j, z_b] = val
