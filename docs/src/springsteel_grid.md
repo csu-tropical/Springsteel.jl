@@ -43,6 +43,49 @@ non-negative, bounding the coefficients bounds the reconstruction *everywhere*, 
 the mish points. See [Positivity-Constrained Fits](cubicbspline.md#Positivity-Constrained-Fits)
 for which legs to bound and which configurations are rejected.
 
+### Axis treatment on the Fourier-azimuth cylinders (RL, RLZ, RLR)
+
+Ring `i` (global index `i' = i + patchOffsetL`) carries the azimuthal wavenumbers
+`k ≤ min(max_wavenumber, i')`, and each wavenumber has its own radial spline fit (a cosine and a
+sine part). Three opt-in keys change those fits; left unset they are bitwise the transform
+without them, and every other geometry refuses them.
+
+```julia
+gp = SpringsteelGridParameters(geometry = "RL", iMin = 0.0, iMax = 24.0e3, num_cells = 16,
+    vars = Dict("u" => 1, "v" => 2, "h" => 3),
+    BCL = Dict("default" => NaturalBC()), BCR = Dict("default" => NaturalBC()),
+    wavenumber_cut  = Dict("default" => :ring_zeros),
+    axis_regularity = Dict("u" => :vector, "v" => :vector, "h" => :scalar))
+```
+
+- `wavenumber_cut = Dict(var => :ring_zeros)` constrains wavenumber `k`'s radial spline to
+  vanish (to rounding) at the ring radii that cannot carry `k` (the default, `:none`, fits them
+  as zeros but leaves the spline nonzero there and the inverse discards it). Then every
+  off-grid evaluation (`regularGridTransform`, `evaluate_unstructured`) agrees with the grid at
+  every ring, and the radial flux divergence of a product, summed over the rings that carry each
+  wavenumber, telescopes to the wall values (to rounding when the quadrature integrates it
+  exactly, `mubar ≥ 4`). The global accuracy is today's; within the first cells of each `k ≥ 3`
+  the spline lags its data. The solve stays banded with a ≤ 3-dimensional dense head per
+  wavenumber; per-wavenumber splines share their variable's buffers. Underneath it is
+  `CubicBSpline.SplineParameters(zero_mish_left = n)`.
+- `BCL_wavenumber = Dict(var => Dict(m => BC, ...))` sets the left (axis) BC by wavenumber: an
+  entry `m` applies from `m` up to the next key, and wavenumbers below the smallest key keep the
+  variable's `BCL`; `m = 0` replaces the wavenumber-0 spline's BC. Values are homogeneous BCs in
+  either spelling.
+- `axis_regularity = Dict(var => :scalar | :vector)` is the regularity table at `r = 0`. A
+  scalar behaves as `r^|m|`: `m = 0` zero slope (R1T1), `m = 1` zero value (R1T0), `|m| ≥ 2`
+  zero value and slope (R2T10). A polar vector component (`u_r`, `u_λ`) behaves as
+  `r^(|m|-1)`: `m = 0` zero value, `|m| = 1` zero slope and a free value (flow across the
+  axis), `|m| ≥ 2` zero value. The exact `|m| = 1` condition also ties `u_r` to `u_λ`, which a
+  per-variable BC cannot express. A Dirichlet `u`, `v` for every wavenumber blocks a uniform
+  cross-axis flow (an error of 0.69 `U`); `:vector` reproduces it to rounding.
+
+A variable sets `axis_regularity` or `BCL_wavenumber`, not both, and neither key combines with
+an inhomogeneous `BCL` (R3X, R1T1X); `:ring_zeros` additionally refuses constrained rings that
+reach the cells of an inhomogeneous right BC. Tiles and sub-grids carry the keys; the
+multipatch builders give them to the first patch only (the one whose left edge is the user's
+`BCL`). Checkpoints store B-vectors, which none of the keys change.
+
 ## Geometry Types
 
 ```@docs

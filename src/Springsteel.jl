@@ -433,6 +433,40 @@ explicitly to control the resolution and silence it.
   convolution on the mish before SB; supports `GaussianFilter` and
   `LanczosFilter`.
 
+## Axis treatment of the Fourier-azimuth cylinders (RL, RLZ, RLR only; opt-in)
+Ring `i` (global index `i' = i + patchOffsetL`) carries the azimuthal wavenumbers
+`k ≤ min(max_wavenumber, i')`, and wavenumber `k` has its own radial spline fit (cosine and
+sine part). All three keys default to empty, which is bitwise the transform without them; every
+other geometry refuses a non-default value.
+- `wavenumber_cut::Dict{String,Symbol} = Dict()`: per variable (`"default"` fallback).
+  `:none` (the default): wavenumber `k`'s radial spline spans the whole radius; the rings that
+  cannot carry `k` enter its fit as zeros and the inverse discards its values there.
+  `:ring_zeros`: wavenumber `k`'s spline is constrained to be exactly zero (to rounding) at the
+  ring radii that cannot carry `k`. A product of two such fields then has a zero radial
+  derivative there, so the ring-summed radial flux divergence `Σ W (1/r) ∂_r(r a b)` over the
+  rings that carry each wavenumber is the full Gauss sum and telescopes to the wall values (to
+  rounding when the quadrature integrates it exactly, `mubar ≥ 4`; at `mubar = 3` the Gauss-3
+  defect remains), and the regular-grid / unstructured evaluation agrees with the grid at every
+  ring. The global fit accuracy is today's; within the first few cells of each `k ≥ 3` the
+  spline lags the data (it must vanish at the inner rings). See
+  `CubicBSpline.SplineParameters.zero_mish_left`.
+- `BCL_wavenumber::Dict{String,Dict{Int,Any}} = Dict()`: per variable (`"default"` fallback),
+  a table `m => BC` of left (axis) boundary conditions by wavenumber: entry `m` applies to
+  wavenumbers `m, m+1, …` up to the next key, wavenumbers below the smallest key keep the
+  variable's `BCL`. Values are homogeneous, non-periodic BCs in either spelling
+  (`DirichletBC()`, `CubicBSpline.R1T0`, …). An entry for `m = 0` replaces the wavenumber-0
+  spline's BCL.
+- `axis_regularity::Dict{String,Symbol} = Dict()`: convenience for `BCL_wavenumber` at an axis
+  `r = 0`, per variable: `:scalar` (`m = 0`: zero slope, R1T1; `m = 1`: zero value, R1T0;
+  `|m| ≥ 2`: zero value and slope, R2T10) or `:vector` for a polar vector component `u_r` or
+  `u_λ` (`m = 0`: zero value; `|m| = 1`: zero slope, free value; `|m| ≥ 2`: zero value). The
+  exact vector condition at `|m| = 1` also couples `u_r` and `u_λ` (a flow across the axis has
+  `u_r = U cos(λ - λ0)`, `u_λ = -U sin(λ - λ0)`: their axis values are one vector), which a
+  per-variable BC cannot impose. A variable may set `axis_regularity` or `BCL_wavenumber`, not
+  both; neither combines with an inhomogeneous `BCL` (R3X, R1T1X). With `:ring_zeros` as well,
+  a scalar's `|m| ≥ 2` zero value and slope add two axis constraints to the ring zeros in the
+  first cell, which costs near-axis accuracy (measured: O(Δ²), 28× at `m = 2`).
+
 ## Tiling (distributed computing)
 - `spectralIndexL::Int64 = 1`: Left spectral index for tile
 - `spectralIndexR::Int64`: Right spectral index (*auto*)
@@ -600,6 +634,19 @@ Base.@kwdef struct SpringsteelGridParameters
     i_regular_out::int = 0
     j_regular_out::int = 0
     k_regular_out::int = 0
+    # Metric weight of the i-direction spline fit (`CubicBSpline.SplineParameters.weight`):
+    # `:none` (default) or `:radial`, which reads the i coordinate as a radius and fits in the
+    # cylindrical metric so the transform preserves ∫ f r dr [dλ] (an axisymmetric r-z cylinder
+    # on an R, RZ or RiRk grid; the RL, RLZ and RLR cylinders, every wavenumber's radial fit
+    # alike). Every other geometry refuses a non-default value at createGrid
+    # (`_I_WEIGHT_GEOMETRIES` in factory.jl).
+    i_weight::Symbol = :none
+    # Axis treatment of the Fourier-azimuth cylinders RL, RLZ, RLR (see the docstring section
+    # "Axis treatment"). All empty by default = bitwise the transform without them; every
+    # other geometry refuses a non-default value at createGrid (`_validate_wavenumber_keys`).
+    wavenumber_cut::Dict{String,Symbol} = Dict{String,Symbol}()
+    BCL_wavenumber::Dict{String,Dict{Int,Any}} = Dict{String,Dict{Int,Any}}()
+    axis_regularity::Dict{String,Symbol} = Dict{String,Symbol}()
 end
 
 # Deprecated alias for SpringsteelGridParameters. Kept for one release

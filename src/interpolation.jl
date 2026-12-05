@@ -1992,7 +1992,7 @@ function _get_ahat_cache_rl(source::SpringsteelGrid, sv::Int)
         p1c = (p - 1) * b_iDim + 1;  p2c = p * b_iDim
         p1s = p * b_iDim + 1;        p2s = (p + 1) * b_iDim
 
-        spc = source.ibasis.data[2, sv]
+        spc = _wn_spline(source.ibasis, 2, sv, k)
         spc.b .= view(source.spectral, p1c:p2c, sv)
         if has_wn_ahat
             spc.ahat .= _get_wavenumber_ahat(source, sv, p)
@@ -2000,7 +2000,7 @@ function _get_ahat_cache_rl(source::SpringsteelGrid, sv::Int)
         SAtransform!(spc)
         a_cache[:, 2k] .= spc.a
 
-        sps = source.ibasis.data[3, sv]
+        sps = _wn_spline(source.ibasis, 3, sv, k)
         sps.b .= view(source.spectral, p1s:p2s, sv)
         if has_wn_ahat
             sps.ahat .= _get_wavenumber_ahat(source, sv, p + 1)
@@ -2058,7 +2058,7 @@ function _get_ahat_cache_rlz(source::SpringsteelGrid, sv::Int)
             p = (k - 1) * 2
             p1 = r2_base + 1 + p * b_iDim;  p2 = p1 + b_iDim - 1
 
-            spc = source.ibasis.data[2, sv]
+            spc = _wn_spline(source.ibasis, 2, sv, k)
             spc.b .= view(source.spectral, p1:p2, sv)
             if has_wn_ahat
                 spc.ahat .= _get_wavenumber_ahat(source, sv, stripe_offset + 1 + p)
@@ -2067,7 +2067,7 @@ function _get_ahat_cache_rlz(source::SpringsteelGrid, sv::Int)
             a_cache[:, stripe_offset + 2k] .= spc.a
 
             p1 = p2 + 1;  p2 = p1 + b_iDim - 1
-            sps = source.ibasis.data[3, sv]
+            sps = _wn_spline(source.ibasis, 3, sv, k)
             sps.b .= view(source.spectral, p1:p2, sv)
             if has_wn_ahat
                 sps.ahat .= _get_wavenumber_ahat(source, sv, stripe_offset + 2 + p)

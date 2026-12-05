@@ -404,7 +404,11 @@ function _update_gp(gp::SpringsteelGridParameters;
         tile_num       = gp.tile_num,
         i_regular_out  = i_regular_out,
         j_regular_out  = j_regular_out,
-        k_regular_out  = k_regular_out)
+        k_regular_out  = k_regular_out,
+        i_weight       = gp.i_weight,
+        wavenumber_cut = gp.wavenumber_cut,
+        BCL_wavenumber = gp.BCL_wavenumber,
+        axis_regularity = gp.axis_regularity)
 end
 
 # Resolve the regular-output sizing sentinels (0 = auto) to geometry-aware
@@ -669,7 +673,8 @@ function _create_cartesian_1d(gp::SpringsteelGridParameters)
             quadrature = gp.quadrature,
             l_q       = var_l_q,
             BCL       = _get_spline_bc(gp.BCL, key),
-            BCR       = _get_spline_bc(gp.BCR, key)))
+            BCR       = _get_spline_bc(gp.BCR, key),
+            weight    = gp.i_weight))
     end
     return grid
 end
@@ -705,7 +710,8 @@ function _create_cartesian_2d_rz(gp::SpringsteelGridParameters)
                 quadrature = gp.quadrature,
                 l_q       = var_l_q,
                 BCL       = _get_spline_bc(gp.BCL, key),
-                BCR       = _get_spline_bc(gp.BCR, key)))
+                BCR       = _get_spline_bc(gp.BCR, key),
+                weight    = gp.i_weight))
         end
         grid.kbasis.data[v] = Chebyshev1D(ChebyshevParameters(
             zmin = gp.kMin,
@@ -767,7 +773,8 @@ function _create_cartesian_2d_rirk(gp::SpringsteelGridParameters)
                     quadrature = gp.quadrature,
                     l_q       = var_l_q,
                     BCL       = _get_spline_bc(gp.BCL, key),
-                    BCR       = _get_spline_bc(gp.BCR, key));
+                    BCR       = _get_spline_bc(gp.BCR, key),
+                    weight    = gp.i_weight);
                 lower = i_lower)
         end
         grid.kbasis.data[v] = Spline1D(SplineParameters(
@@ -942,6 +949,189 @@ function _fill_fourier_rings_sph!(rings_arr, gp::SpringsteelGridParameters, mish
     end
 end
 
+# ── Metric weight of the i-direction spline fit (`SpringsteelGridParameters.i_weight`) ──────
+#
+# A weight is a property of the i basis' METRIC, `SplineParameters.weight` (w(x) in the fit
+# Σ W w (u − f)² + ε_q ∫ w (u‴)²), so a grid only decides whether its i coordinate IS that
+# metric's coordinate. `:radial` (w = x) is the cylindrical radius: an axisymmetric cylinder read
+# off a Cartesian spline-i grid (R, RZ, RiRk) and the Fourier-azimuth cylinders (RL, RLZ, RLR).
+# On the latter EVERY radial spline takes it -- wavenumber 0 and the cosine and sine parts of every
+# k: by ring Parseval (the ring coefficients are amplitudes, independent of the ring's point
+# count) the least-squares fit in the cylindrical metric Σ W r (2π/N) (u − f)² decouples exactly
+# into one radial fit per wavenumber and part, all with the weight r, so the refit is one
+# projection self-adjoint in that metric. Only wavenumber 0 carries ∫ f r dr dλ. The spherical
+# grids' i coordinate is a latitude, whose metric is a different weight (not implemented), and
+# the Cartesian 2-D/3-D spline grids have no radius: both refuse every weight but `:none`.
+# Adding a geometry or a weight is one entry here plus the weight's `_wq` in CubicBSpline.
+const _I_WEIGHT_GEOMETRIES = Dict{Symbol,NTuple{7,String}}(
+    :radial => ("R", "Spline1D", "RZ", "RiRk", "RL", "RLZ", "RLR"))
+
+function _validate_i_weight(w::Symbol, geom::String, geometry)
+    w === :none && return nothing
+    haskey(_I_WEIGHT_GEOMETRIES, w) || throw(ArgumentError(
+        "Unknown i_weight $(repr(w)). Use :none or one of $(sort(collect(keys(_I_WEIGHT_GEOMETRIES))))."))
+    geom in _I_WEIGHT_GEOMETRIES[w] || throw(ArgumentError(
+        "i_weight = $(repr(w)) is supported on the $(join(_I_WEIGHT_GEOMETRIES[w], ", ")) grids " *
+        "only (their i coordinate is a cylindrical radius); got geometry $(repr(geometry))."))
+    return nothing
+end
+
+# ── Axis treatment of the Fourier-azimuth cylinders (RL, RLZ, RLR) ───────────────────────────
+#
+# Ring i (global index i' = patchOffsetL + i) carries the wavenumbers k ≤ min(max_wavenumber,
+# i'), and each wavenumber k has its own radial fit (cosine and sine part). By default all of
+# them use the variable's two shared splines `ibasis.data[2:3, v]`, so every wavenumber has the
+# variable's BCL, and wavenumber k's spline is fitted to its ring amplitudes with zeros on the
+# rings that cannot carry it (the inverse discards its values there). Three opt-in keys give
+# wavenumber k its OWN spline instead (`SplineBasisArray.wn`, read through `_wn_spline`):
+#
+#   wavenumber_cut = :ring_zeros   the spline is constrained to vanish at the rings that cannot
+#                                  carry k (`SplineParameters.zero_mish_left`): those rings are
+#                                  the first k - 1 - patchOffsetL mish points of this grid.
+#   BCL_wavenumber / axis_regularity   a left (axis) BC per wavenumber.
+#
+# Only the SA solve depends on the spline (SB and SI do not), so the forward transform, the
+# spectral layout, the B-vectors, halos and checkpoints are unchanged by all three.
+
+const _WAVENUMBER_CUT_MODES = (:none, :ring_zeros)
+const _AXIS_REGULARITY_KINDS = (:none, :scalar, :vector)
+const _AXIS_KEY_GEOMETRIES = ("RL", "RLZ", "RLR")
+
+# Regularity at r = 0 of wavenumber m: a scalar behaves as r^|m| (m = 0 zero slope, m = 1 zero
+# value, |m| ≥ 2 zero value and slope); a polar vector component (u_r, u_λ) as r^(|m|-1)
+# (m = 0 zero value, |m| = 1 zero slope with a free value: flow across the axis, |m| ≥ 2 zero
+# value). The exact |m| = 1 vector condition also couples u_r and u_λ, which a per-variable BC
+# cannot express. Each entry applies from its wavenumber up to the next one.
+const _AXIS_REGULARITY_BCS = Dict{Symbol,Vector{Pair{Int,Dict}}}(
+    :scalar => Pair{Int,Dict}[0 => CubicBSpline.R1T1, 1 => CubicBSpline.R1T0, 2 => CubicBSpline.R2T10],
+    :vector => Pair{Int,Dict}[0 => CubicBSpline.R1T0, 1 => CubicBSpline.R1T1, 2 => CubicBSpline.R1T0])
+
+_var_lookup(d::Dict, key, default) = get(d, key, get(d, "default", default))
+
+_spline_bc_inhomogeneous(bc::Dict) = haskey(bc, "R3X") || haskey(bc, "X1")
+
+# The per-wavenumber left-BC table of one variable, sorted by wavenumber, or `nothing`.
+function _axis_bc_table(gp::SpringsteelGridParameters, key::String)
+    tbl = _var_lookup(gp.BCL_wavenumber, key, nothing)
+    reg = _var_lookup(gp.axis_regularity, key, :none)
+    if tbl !== nothing && !isempty(tbl)
+        reg === :none || throw(ArgumentError(
+            "variable $(repr(key)) sets both BCL_wavenumber and axis_regularity; set one"))
+        out = Pair{Int,Dict}[]
+        for (m, bc) in tbl
+            m >= 0 || throw(ArgumentError(
+                "BCL_wavenumber[$(repr(key))] keys are wavenumbers ≥ 0, got $m"))
+            bc isa BoundaryConditions && is_inhomogeneous(bc) && throw(ArgumentError(
+                "BCL_wavenumber[$(repr(key))][$m] = $bc is inhomogeneous; only homogeneous BCs " *
+                "can be set per wavenumber"))
+            d = _convert_bc(bc, :spline)
+            (d == CubicBSpline.PERIODIC || _spline_bc_inhomogeneous(d)) && throw(ArgumentError(
+                "BCL_wavenumber[$(repr(key))][$m] = $d: PERIODIC and inhomogeneous (R3X, R1T1X) " *
+                "BCs cannot be set per wavenumber"))
+            push!(out, m => d)
+        end
+        return sort!(out; by = first)
+    end
+    reg === :none && return nothing
+    return _AXIS_REGULARITY_BCS[reg]
+end
+
+function _bc_at(tbl::Vector{Pair{Int,Dict}}, k::Int, base::Dict)
+    i = findlast(p -> first(p) <= k, tbl)
+    return i === nothing ? base : last(tbl[i])
+end
+
+function _validate_wavenumber_keys(gp::SpringsteelGridParameters, geom::String)
+    for (key, m) in gp.wavenumber_cut
+        m in _WAVENUMBER_CUT_MODES || throw(ArgumentError(
+            "Unknown wavenumber_cut $(repr(m)) for $(repr(key)). Use one of $(_WAVENUMBER_CUT_MODES)."))
+    end
+    for (key, a) in gp.axis_regularity
+        a in _AXIS_REGULARITY_KINDS || throw(ArgumentError(
+            "Unknown axis_regularity $(repr(a)) for $(repr(key)). Use one of $(_AXIS_REGULARITY_KINDS)."))
+    end
+    active = any(!=(:none), values(gp.wavenumber_cut)) || any(!=(:none), values(gp.axis_regularity)) ||
+             any(!isempty, values(gp.BCL_wavenumber))
+    active || return nothing
+    geom in _AXIS_KEY_GEOMETRIES || throw(ArgumentError(
+        "wavenumber_cut, BCL_wavenumber and axis_regularity are supported on the " *
+        "$(join(_AXIS_KEY_GEOMETRIES, ", ")) grids only (a Fourier azimuth whose ring i carries " *
+        "wavenumbers k ≤ i); got geometry $(repr(gp.geometry))."))
+    for key in keys(gp.vars)
+        tbl = _axis_bc_table(gp, key)
+        cut = _var_lookup(gp.wavenumber_cut, key, :none) !== :none
+        (tbl === nothing && !cut) && continue
+        _spline_bc_inhomogeneous(_get_spline_bc(gp.BCL, key)) && throw(ArgumentError(
+            "variable $(repr(key)) has the inhomogeneous BCL $(_get_spline_bc(gp.BCL, key)) " *
+            "(an interface), which wavenumber_cut / BCL_wavenumber / axis_regularity refuse"))
+    end
+    return nothing
+end
+
+_with_spline_bcl(sp::CubicBSpline.SplineParameters, bcl::Dict) = CubicBSpline.SplineParameters(
+    xmin = sp.xmin, xmax = sp.xmax, num_cells = sp.num_cells, mubar = sp.mubar,
+    quadrature = sp.quadrature, l_q = sp.l_q, BCL = bcl, BCR = sp.BCR, weight = sp.weight,
+    zero_mish_left = sp.zero_mish_left)
+
+_with_zero_mish(sp::CubicBSpline.SplineParameters, n::Int) = CubicBSpline.SplineParameters(
+    xmin = sp.xmin, xmax = sp.xmax, num_cells = sp.num_cells, mubar = sp.mubar,
+    quadrature = sp.quadrature, l_q = sp.l_q, BCL = sp.BCL, BCR = sp.BCR, weight = sp.weight,
+    zero_mish_left = n)
+
+# Largest wavenumber any ring of variable v carries (max_wavenumber and the ring capacity).
+# RL keeps one ring set per variable; RLZ / RLR share (iDim, b_kDim) rings across variables.
+function _ring_kcap(grid::SpringsteelGrid, v::Int)
+    rings = grid.jbasis.data
+    col = _normalize_geometry(grid.params.geometry) == "RL" ? v : 1
+    return maximum(rings[r, col].params.kmax for r in 1:size(rings, 1))
+end
+
+# Number of this grid's rings (its first mish points) that cannot carry wavenumber k.
+_noncarrying_rings(gp::SpringsteelGridParameters, k::Int) = clamp(k - 1 - gp.patchOffsetL, 0, gp.iDim)
+
+# Give every wavenumber of an opted-in variable its own radial spline (see above). Returns the
+# grid itself, untouched, when no variable opts in. Splines are shared wherever the parameters
+# coincide: one pair (cos, sin) per distinct BC per variable owns the working buffers, and the
+# point-constrained splines of `:ring_zeros` borrow them (`_Spline1D_sharing_buffers`), so each
+# constrained wavenumber costs only its small factor. Above the rings' wavenumber cap every ring
+# holds zeros and the fit is zero with any spline, so those wavenumbers take no constraint.
+function _install_wavenumber_splines(grid::SpringsteelGrid)
+    gp = grid.params
+    tables = Dict(key => _axis_bc_table(gp, key) for key in keys(gp.vars))
+    cuts = Dict(key => _var_lookup(gp.wavenumber_cut, key, :none) === :ring_zeros for key in keys(gp.vars))
+    (any(!isnothing, values(tables)) || any(values(cuts))) || return grid
+    data = grid.ibasis.data
+    kDim_wn = gp.iDim + gp.patchOffsetL
+    wn = Array{Spline1D,3}(undef, 2, kDim_wn, length(gp.vars))
+    for key in keys(gp.vars)
+        v = gp.vars[key]
+        tbl = tables[key]
+        base_bcl = data[2, v].params.BCL
+        if tbl !== nothing
+            bc0 = _bc_at(tbl, 0, base_bcl)
+            bc0 == data[1, v].params.BCL || (data[1, v] = Spline1D(_with_spline_bcl(data[1, v].params, bc0)))
+        end
+        kcap = cuts[key] ? min(kDim_wn, _ring_kcap(grid, v)) : 0
+        owners = Dict{Dict,NTuple{2,Spline1D}}()
+        for k in 1:kDim_wn
+            bck = tbl === nothing ? base_bcl : _bc_at(tbl, k, base_bcl)
+            own = get!(owners, bck) do
+                bck == base_bcl ? (data[2, v], data[3, v]) :
+                    (Spline1D(_with_spline_bcl(data[2, v].params, bck)),
+                     Spline1D(_with_spline_bcl(data[3, v].params, bck)))
+            end
+            nz = k <= kcap ? _noncarrying_rings(gp, k) : 0
+            for part in 1:2
+                o = own[part]
+                wn[part, k, v] = nz == 0 ? o :
+                    CubicBSpline._Spline1D_sharing_buffers(_with_zero_mish(o.params, nz), o)
+            end
+        end
+    end
+    ib = typeof(grid.ibasis)(data, grid.ibasis.wall_du, wn)
+    return typeof(grid)(gp, ib, grid.jbasis, grid.kbasis, grid.spectral, grid.physical)
+end
+
 # 2D Cylindrical Spline×Fourier (RL)
 function _create_cylindrical_2d_rl(gp::SpringsteelGridParameters)
     nvars   = length(values(gp.vars))
@@ -976,12 +1166,13 @@ function _create_cylindrical_2d_rl(gp::SpringsteelGridParameters)
                 quadrature = gp.quadrature,
                 l_q       = var_l_q,
                 BCL       = _get_spline_bc(gp.BCL, key),
-                BCR       = _get_spline_bc(gp.BCR, key)))
+                BCR       = _get_spline_bc(gp.BCR, key),
+                weight    = gp.i_weight))
         end
         var_kmax = get(gp.max_wavenumber, key, get(gp.max_wavenumber, "default", -1))
         _fill_fourier_rings_cyl!(grid.jbasis.data, gp, var_kmax, v)
     end
-    return grid
+    return _install_wavenumber_splines(grid)
 end
 
 # 3D Cylindrical Spline×Fourier×Chebyshev (RLZ)
@@ -1017,7 +1208,8 @@ function _create_cylindrical_3d_rlz(gp::SpringsteelGridParameters)
                 quadrature = gp.quadrature,
                 l_q       = var_l_q,
                 BCL       = _get_spline_bc(gp.BCL, key),
-                BCR       = _get_spline_bc(gp.BCR, key)))
+                BCR       = _get_spline_bc(gp.BCR, key),
+                weight    = gp.i_weight))
         end
         grid.kbasis.data[v] = Chebyshev1D(ChebyshevParameters(
             zmin = gp.kMin,
@@ -1036,7 +1228,7 @@ function _create_cylindrical_3d_rlz(gp::SpringsteelGridParameters)
     for b in 1:gp.b_kDim
         _fill_fourier_rings_cyl!(grid.jbasis.data, gp, var_kmax, b)
     end
-    return grid
+    return _install_wavenumber_splines(grid)
 end
 
 # 2D Spherical Spline×Fourier (SL)
@@ -1172,7 +1364,8 @@ function _create_cylindrical_3d_rlr(gp::SpringsteelGridParameters)
                 quadrature = gp.quadrature,
                 l_q       = var_l_q,
                 BCL       = _get_spline_bc(gp.BCL, key),
-                BCR       = _get_spline_bc(gp.BCR, key)))
+                BCR       = _get_spline_bc(gp.BCR, key),
+                weight    = gp.i_weight))
         end
         grid.kbasis.data[v] = Spline1D(SplineParameters(
             xmin      = gp.kMin,
@@ -1192,7 +1385,7 @@ function _create_cylindrical_3d_rlr(gp::SpringsteelGridParameters)
     for b in 1:gp.b_kDim
         _fill_fourier_rings_cyl!(grid.jbasis.data, gp, var_kmax, b)
     end
-    return grid
+    return _install_wavenumber_splines(grid)
 end
 
 # 3D Spherical Spline×Fourier×Spline (SLR)
@@ -1521,6 +1714,8 @@ function createGrid(gp::SpringsteelGridParameters)
     gp_final = compute_derived_params(gp)
     geom     = _normalize_geometry(gp_final.geometry)
     _validate_spline_filter(gp_final.spline_filter, gp_final)
+    _validate_i_weight(gp_final.i_weight, geom, gp_final.geometry)
+    _validate_wavenumber_keys(gp_final, geom)
 
     # ── Spline-based ─────────────────────────────────────────────────────────────
     if geom in ("R", "Spline1D")
@@ -1650,6 +1845,10 @@ function _subgrid_for_solution(grid::SpringsteelGrid, var_names::Vector{String})
         i_regular_out  = p.i_regular_out,
         j_regular_out  = p.j_regular_out,
         k_regular_out  = p.k_regular_out,
+        i_weight       = p.i_weight,
+        wavenumber_cut = _narrow_var_dict(p.wavenumber_cut, var_names),
+        BCL_wavenumber = _narrow_var_dict(p.BCL_wavenumber, var_names),
+        axis_regularity = _narrow_var_dict(p.axis_regularity, var_names),
     )
 
     return createGrid(new_p)

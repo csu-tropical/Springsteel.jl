@@ -315,7 +315,7 @@ function gridTransform(grid::_RLGrid, physical::Array{real}, spectral::Array{rea
 
             p1 = ((p - 1) * b_iDim) + 1
             p2 = p * b_iDim
-            ispR = grid.ibasis.data[2, v]
+            ispR = _wn_spline(grid.ibasis, 2, v, k)
             copyto!(ispR.b, view(spectral, p1:p2, v))
             if has_wn_ahat
                 ispR.ahat .= _get_wavenumber_ahat(grid, v, p)
@@ -333,7 +333,7 @@ function gridTransform(grid::_RLGrid, physical::Array{real}, spectral::Array{rea
 
             p1 = (p * b_iDim) + 1
             p2 = (p + 1) * b_iDim
-            ispI = grid.ibasis.data[3, v]
+            ispI = _wn_spline(grid.ibasis, 3, v, k)
             copyto!(ispI.b, view(spectral, p1:p2, v))
             if has_wn_ahat
                 ispI.ahat .= _get_wavenumber_ahat(grid, v, p + 1)
@@ -744,7 +744,7 @@ function gridTransform(grid::_RLZGrid, physical::Array{real}, spectral::Array{re
                     p1 = r2 + 1 + (p * b_iDim)
                     p2 = p1 + b_iDim - 1
 
-                    ispR = grid.ibasis.data[2, v]
+                    ispR = _wn_spline(grid.ibasis, 2, v, k)
                     copyto!(ispR.b, view(spectral, p1:p2, v))
                     if has_wn_ahat
                         ispR.ahat .= _get_wavenumber_ahat(grid, v, z_slot_base + 1 + p)
@@ -769,7 +769,7 @@ function gridTransform(grid::_RLZGrid, physical::Array{real}, spectral::Array{re
 
                     p1 = p2 + 1
                     p2 = p1 + b_iDim - 1
-                    ispI = grid.ibasis.data[3, v]
+                    ispI = _wn_spline(grid.ibasis, 3, v, k)
                     copyto!(ispI.b, view(spectral, p1:p2, v))
                     if has_wn_ahat
                         ispI.ahat .= _get_wavenumber_ahat(grid, v, z_slot_base + 1 + p + 1)
@@ -930,8 +930,11 @@ returning field values and all five derivatives.
 **Algorithm**: Evaluates each Fourier-wavenumber radial spline at `r_pts` once (the
 ``a_k(r)`` amplitudes), then reconstructs the field via the Fourier series at every
 `(r, λ)` pair.  The FFTW R2HC convention stores k≥1 cosine/sine amplitudes at half
-their physical-space value, so the reconstruction multiplies k≥1 terms by 2:
-``f(r,λ) = a_0(r) + 2\\sum_k [a^c_k(r)\\cos(kλ) + a^s_k(r)\\sin(kλ)]``.
+their physical-space value, and its "imaginary" slot holds ``\\mathrm{Im}\\,X_k`` of
+``X_k = \\sum_j x_j e^{-ikλ_j}``, i.e. MINUS the sine amplitude, so the reconstruction is
+``f(r,λ) = a_0(r) + 2\\sum_k [a^c_k(r)\\cos(kλ) - a^s_k(r)\\sin(kλ)]``
+(as in `evaluate_unstructured` and the ring inverse; before v1.4.0 this used `+`, which
+mirrored every odd-in-λ component).
 Cost: `O(kDim × n_r)` spline evaluations plus `O(n_r × n_λ × kDim)`
 floating-point operations.
 
@@ -986,14 +989,14 @@ function regularGridTransform(grid::_RLGrid, r_pts::AbstractVector{Float64}, λ_
             p1c = (p - 1) * b_iDim + 1;  p2c = p       * b_iDim   # cosine block
             p1s =  p      * b_iDim + 1;  p2s = (p + 1) * b_iDim   # sine block
 
-            spc = grid.ibasis.data[2, v]
+            spc = _wn_spline(grid.ibasis, 2, v, k)
             spc.b .= view(grid.spectral, p1c:p2c, v)
             SAtransform!(spc)
             SItransform(spc,   r_vec, view(ak,    :, 2k))
             SIxtransform(spc,  r_vec, view(ak_r,  :, 2k))
             SIxxtransform(spc, r_vec, view(ak_rr, :, 2k))
 
-            sps = grid.ibasis.data[3, v]
+            sps = _wn_spline(grid.ibasis, 3, v, k)
             sps.b .= view(grid.spectral, p1s:p2s, v)
             SAtransform!(sps)
             SItransform(sps,   r_vec, view(ak,    :, 2k + 1))
@@ -1005,7 +1008,8 @@ function regularGridTransform(grid::_RLGrid, r_pts::AbstractVector{Float64}, λ_
         # NOTE: Fourier B-coefficients from FBtransform use FFTW R2HC convention
         # where k≥1 cosine/sine amplitudes are stored at half their physical-space
         # amplitude (the inverse FFT in FItransform handles this automatically, but
-        # this analytical reconstruction must multiply k≥1 terms by 2).
+        # this analytical reconstruction must multiply k≥1 terms by 2), and the
+        # "imaginary" slot holds the NEGATIVE sine amplitude: synthesis subtracts it.
         idx = 1
         for i in 1:n_r
             for j in 1:n_λ
@@ -1018,11 +1022,11 @@ function regularGridTransform(grid::_RLGrid, r_pts::AbstractVector{Float64}, λ_
                 for k in 1:kDim
                     ck   = cos(k * λ);  sk = sin(k * λ)
                     rc   = ak[i, 2k];   rs = ak[i, 2k + 1]
-                    f   += 2.0 * (rc * ck + rs * sk)
-                    fr  += 2.0 * (ak_r[i, 2k] * ck + ak_r[i, 2k + 1] * sk)
-                    frr += 2.0 * (ak_rr[i, 2k] * ck + ak_rr[i, 2k + 1] * sk)
-                    fλ  += 2.0 * k * (-rc * sk + rs * ck)
-                    fλλ -= 2.0 * k^2 * (rc * ck + rs * sk)
+                    f   += 2.0 * (rc * ck - rs * sk)
+                    fr  += 2.0 * (ak_r[i, 2k] * ck - ak_r[i, 2k + 1] * sk)
+                    frr += 2.0 * (ak_rr[i, 2k] * ck - ak_rr[i, 2k + 1] * sk)
+                    fλ  -= 2.0 * k * (rc * sk + rs * ck)
+                    fλλ -= 2.0 * k^2 * (rc * ck - rs * sk)
                 end
                 physical[idx, v, 1] = f
                 physical[idx, v, 2] = fr
@@ -1228,7 +1232,7 @@ function regularGridTransform(grid::_RLZGrid, r_pts::AbstractVector{Float64},
                 for k in 1:kDim_wn
                     p  = (k - 1) * 2            # RLZ convention: p = (k-1)*2
                     p1 = r2 + 1 + p * b_iDim;  p2 = p1 + b_iDim - 1
-                    spc = grid.ibasis.data[2, v]
+                    spc = _wn_spline(grid.ibasis, 2, v, k)
                     spc.b .= view(grid.spectral, p1:p2, v)
                     SAtransform!(spc)
                     if dr == 0; SItransform(spc,   r_vec, view(spline_vals, :, z_b, 2k))
@@ -1236,7 +1240,7 @@ function regularGridTransform(grid::_RLZGrid, r_pts::AbstractVector{Float64},
                     else;           SIxxtransform(spc, r_vec, view(spline_vals, :, z_b, 2k)); end
 
                     p1 = p2 + 1;  p2 = p1 + b_iDim - 1
-                    sps = grid.ibasis.data[3, v]
+                    sps = _wn_spline(grid.ibasis, 3, v, k)
                     sps.b .= view(grid.spectral, p1:p2, v)
                     SAtransform!(sps)
                     if dr == 0; SItransform(sps,   r_vec, view(spline_vals, :, z_b, 2k + 1))
@@ -1262,11 +1266,11 @@ function regularGridTransform(grid::_RLZGrid, r_pts::AbstractVector{Float64},
                                 rs = spline_vals[ri, z_b, 2k + 1]
                                 ck = cos(k * λ);  sk = sin(k * λ)
                                 if dl == 0
-                                    val += 2.0 * (rc * ck + rs * sk)
+                                    val += 2.0 * (rc * ck - rs * sk)
                                 elseif dl == 1
-                                    val += 2.0 * k * (-rc * sk + rs * ck)
+                                    val -= 2.0 * k * (rc * sk + rs * ck)
                                 else
-                                    val -= 2.0 * k^2 * (rc * ck + rs * sk)
+                                    val -= 2.0 * k^2 * (rc * ck - rs * sk)
                                 end
                             end
                             fourier_b[ri, j, z_b] = val
@@ -1516,7 +1520,7 @@ function gridTransform(grid::_RLRGrid, physical::Array{real}, spectral::Array{re
                     p1 = r2 + 1 + (p * b_iDim)
                     p2 = p1 + b_iDim - 1
 
-                    ispR = grid.ibasis.data[2, v]
+                    ispR = _wn_spline(grid.ibasis, 2, v, k)
                     copyto!(ispR.b, view(spectral, p1:p2, v))
                     if has_wn_ahat
                         ispR.ahat .= _get_wavenumber_ahat(grid, v, z_slot_base + 1 + p)
@@ -1541,7 +1545,7 @@ function gridTransform(grid::_RLRGrid, physical::Array{real}, spectral::Array{re
 
                     p1 = p2 + 1
                     p2 = p1 + b_iDim - 1
-                    ispI = grid.ibasis.data[3, v]
+                    ispI = _wn_spline(grid.ibasis, 3, v, k)
                     copyto!(ispI.b, view(spectral, p1:p2, v))
                     if has_wn_ahat
                         ispI.ahat .= _get_wavenumber_ahat(grid, v, z_slot_base + 1 + p + 1)
@@ -1705,7 +1709,7 @@ function regularGridTransform(grid::_RLRGrid, r_pts::AbstractVector{Float64},
                 for k in 1:kDim_wn
                     p  = (k - 1) * 2
                     p1 = r2 + 1 + p * b_iDim;  p2 = p1 + b_iDim - 1
-                    spc = grid.ibasis.data[2, v]
+                    spc = _wn_spline(grid.ibasis, 2, v, k)
                     spc.b .= view(grid.spectral, p1:p2, v)
                     SAtransform!(spc)
                     if dr == 0; SItransform(spc,   r_vec, view(spline_vals, :, z_b, 2k))
@@ -1713,7 +1717,7 @@ function regularGridTransform(grid::_RLRGrid, r_pts::AbstractVector{Float64},
                     else;           SIxxtransform(spc, r_vec, view(spline_vals, :, z_b, 2k)); end
 
                     p1 = p2 + 1;  p2 = p1 + b_iDim - 1
-                    sps = grid.ibasis.data[3, v]
+                    sps = _wn_spline(grid.ibasis, 3, v, k)
                     sps.b .= view(grid.spectral, p1:p2, v)
                     SAtransform!(sps)
                     if dr == 0; SItransform(sps,   r_vec, view(spline_vals, :, z_b, 2k + 1))
@@ -1736,11 +1740,11 @@ function regularGridTransform(grid::_RLRGrid, r_pts::AbstractVector{Float64},
                                 rs = spline_vals[ri, z_b, 2k + 1]
                                 ck = cos(k * λ);  sk = sin(k * λ)
                                 if dl == 0
-                                    val += 2.0 * (rc * ck + rs * sk)
+                                    val += 2.0 * (rc * ck - rs * sk)
                                 elseif dl == 1
-                                    val += 2.0 * k * (-rc * sk + rs * ck)
+                                    val -= 2.0 * k * (rc * sk + rs * ck)
                                 else
-                                    val -= 2.0 * k^2 * (rc * ck + rs * sk)
+                                    val -= 2.0 * k^2 * (rc * ck - rs * sk)
                                 end
                             end
                             fourier_b[ri, j, z_b] = val
