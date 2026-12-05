@@ -207,6 +207,18 @@ silently ignored.
 
 ---
 
+### Point-constrained fits: `zero_mish_left`
+
+`SplineParameters(zero_mish_left = n)` fits over the BC space intersected with the splines
+that vanish at the first `n` mish points: the minimiser of the same `(P + Q)` functional under
+those equality constraints, so the reconstruction is zero to rounding there. Only the open-form
+solve changes (a `PointConstrainedFactor`): the constraints touch the first few coefficients,
+whose admissible set is built cell by cell (dimension `≤ 3`; coefficients that whole cells of
+constraints force to zero are exactly zero), and the solve is the banded factor of the reversed
+open-form matrix (shared by every `n`) plus a `≤ 3 × 3` dense head. SB, SI, `Γ`, the `(P + Q)`
+matrix and the integration operator are the unconstrained spline's and are shared with it.
+Refused with PERIODIC BCs and an inhomogeneous left BC; no positivity bound can be installed.
+
 ## Boundary Condition Constants
 
 ```@docs
