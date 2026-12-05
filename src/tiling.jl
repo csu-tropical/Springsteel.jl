@@ -95,7 +95,10 @@ function _create_tile_from_patch(patch::SpringsteelGrid,
         patchOffsetL   = patch.params.patchOffsetL +
                          (spectralIndexL - 1) * patch.params.mubar,
         tile_num       = tile_num,
-        i_weight       = patch.params.i_weight)
+        i_weight       = patch.params.i_weight,
+        wavenumber_cut = patch.params.wavenumber_cut,
+        BCL_wavenumber = patch.params.BCL_wavenumber,
+        axis_regularity = patch.params.axis_regularity)
     return createGrid(tile_gp)
 end
 
@@ -1551,16 +1554,16 @@ function splineTransform!(sharedSpectral::SharedArray{real}, tile::_RLGrid)
             p1 = ((p - 1) * b_iDim) + 1
             p2 = p * b_iDim
             if has_wn_ahat
-                tile.ibasis.data[2, v].ahat .= _get_wavenumber_ahat(tile, v, p)
+                _wn_spline(tile.ibasis, 2, v, k).ahat .= _get_wavenumber_ahat(tile, v, p)
             end
-            tile.spectral[p1:p2, v] .= SAtransform(tile.ibasis.data[2, v],
+            tile.spectral[p1:p2, v] .= SAtransform(_wn_spline(tile.ibasis, 2, v, k),
                                                      view(sharedSpectral, p1:p2, v))
             p1 = p * b_iDim + 1
             p2 = (p + 1) * b_iDim
             if has_wn_ahat
-                tile.ibasis.data[3, v].ahat .= _get_wavenumber_ahat(tile, v, p + 1)
+                _wn_spline(tile.ibasis, 3, v, k).ahat .= _get_wavenumber_ahat(tile, v, p + 1)
             end
-            tile.spectral[p1:p2, v] .= SAtransform(tile.ibasis.data[3, v],
+            tile.spectral[p1:p2, v] .= SAtransform(_wn_spline(tile.ibasis, 3, v, k),
                                                      view(sharedSpectral, p1:p2, v))
         end
     end
@@ -1931,11 +1934,11 @@ function splineTransform!(sharedSpectral::SharedArray{real}, tile::_RLZGrid)
                 p  = (k - 1) * 2
                 p1 = r2 + 1 + (p * b_iDim)
                 p2 = p1 + b_iDim - 1
-                tile.spectral[p1:p2, v] .= SAtransform(tile.ibasis.data[2, v],
+                tile.spectral[p1:p2, v] .= SAtransform(_wn_spline(tile.ibasis, 2, v, k),
                                                          view(sharedSpectral, p1:p2, v))
                 p1 = p2 + 1
                 p2 = p1 + b_iDim - 1
-                tile.spectral[p1:p2, v] .= SAtransform(tile.ibasis.data[3, v],
+                tile.spectral[p1:p2, v] .= SAtransform(_wn_spline(tile.ibasis, 3, v, k),
                                                          view(sharedSpectral, p1:p2, v))
             end
         end
@@ -2329,16 +2332,16 @@ function splineTransform!(sharedSpectral::SharedArray{real}, tile::_RLRGrid)
                 p1 = r2 + 1 + (p * b_iDim)
                 p2 = p1 + b_iDim - 1
                 if has_wn_ahat
-                    tile.ibasis.data[2, v].ahat .= _get_wavenumber_ahat(tile, v, z_slot_base + 1 + p)
+                    _wn_spline(tile.ibasis, 2, v, k).ahat .= _get_wavenumber_ahat(tile, v, z_slot_base + 1 + p)
                 end
-                tile.spectral[p1:p2, v] .= SAtransform(tile.ibasis.data[2, v],
+                tile.spectral[p1:p2, v] .= SAtransform(_wn_spline(tile.ibasis, 2, v, k),
                                                          view(sharedSpectral, p1:p2, v))
                 p1 = p2 + 1
                 p2 = p1 + b_iDim - 1
                 if has_wn_ahat
-                    tile.ibasis.data[3, v].ahat .= _get_wavenumber_ahat(tile, v, z_slot_base + 2 + p)
+                    _wn_spline(tile.ibasis, 3, v, k).ahat .= _get_wavenumber_ahat(tile, v, z_slot_base + 2 + p)
                 end
-                tile.spectral[p1:p2, v] .= SAtransform(tile.ibasis.data[3, v],
+                tile.spectral[p1:p2, v] .= SAtransform(_wn_spline(tile.ibasis, 3, v, k),
                                                          view(sharedSpectral, p1:p2, v))
             end
         end
@@ -3968,10 +3971,10 @@ function splineTransform!(sharedSpectral::SharedArray{real},
             pp1 = (p - 1) * b_iDim_patch + 1
             tp1 = (p - 1) * b_iDim_tile + 1
             if has_wn_ahat
-                patch.ibasis.data[2, v].ahat .= _get_wavenumber_ahat(patch, v, p)
+                _wn_spline(patch.ibasis, 2, v, k).ahat .= _get_wavenumber_ahat(patch, v, p)
             end
             patch.spectral[pp1:pp1+b_iDim_patch-1, v] .=
-                SAtransform(patch.ibasis.data[2, v],
+                SAtransform(_wn_spline(patch.ibasis, 2, v, k),
                             view(sharedSpectral, pp1:pp1+b_iDim_patch-1, v))
             tile.spectral[tp1:tp1+b_iDim_tile-1, v] .=
                 patch.spectral[pp1+siL-1:pp1+siL+b_iDim_tile-2, v]
@@ -3980,10 +3983,10 @@ function splineTransform!(sharedSpectral::SharedArray{real},
             pp1 = p * b_iDim_patch + 1
             tp1 = p * b_iDim_tile + 1
             if has_wn_ahat
-                patch.ibasis.data[3, v].ahat .= _get_wavenumber_ahat(patch, v, p + 1)
+                _wn_spline(patch.ibasis, 3, v, k).ahat .= _get_wavenumber_ahat(patch, v, p + 1)
             end
             patch.spectral[pp1:pp1+b_iDim_patch-1, v] .=
-                SAtransform(patch.ibasis.data[3, v],
+                SAtransform(_wn_spline(patch.ibasis, 3, v, k),
                             view(sharedSpectral, pp1:pp1+b_iDim_patch-1, v))
             tile.spectral[tp1:tp1+b_iDim_tile-1, v] .=
                 patch.spectral[pp1+siL-1:pp1+siL+b_iDim_tile-2, v]
@@ -4070,7 +4073,7 @@ function splineTransform!(sharedSpectral::SharedArray{real},
                 pp1 = pr_base + b_iDim_patch + p * b_iDim_patch + 1
                 tp1 = tr_base + b_iDim_tile + p * b_iDim_tile + 1
                 patch.spectral[pp1:pp1+b_iDim_patch-1, v] .=
-                    SAtransform(patch.ibasis.data[2, v],
+                    SAtransform(_wn_spline(patch.ibasis, 2, v, k),
                                 view(sharedSpectral, pp1:pp1+b_iDim_patch-1, v))
                 tile.spectral[tp1:tp1+b_iDim_tile-1, v] .=
                     patch.spectral[pp1+siL-1:pp1+siL+b_iDim_tile-2, v]
@@ -4079,7 +4082,7 @@ function splineTransform!(sharedSpectral::SharedArray{real},
                 pp1 = pp1 + b_iDim_patch
                 tp1 = tp1 + b_iDim_tile
                 patch.spectral[pp1:pp1+b_iDim_patch-1, v] .=
-                    SAtransform(patch.ibasis.data[3, v],
+                    SAtransform(_wn_spline(patch.ibasis, 3, v, k),
                                 view(sharedSpectral, pp1:pp1+b_iDim_patch-1, v))
                 tile.spectral[tp1:tp1+b_iDim_tile-1, v] .=
                     patch.spectral[pp1+siL-1:pp1+siL+b_iDim_tile-2, v]
@@ -4140,10 +4143,10 @@ function splineTransform!(sharedSpectral::SharedArray{real},
                 pp1 = pr_base + b_iDim_patch + p * b_iDim_patch + 1
                 tp1 = tr_base + b_iDim_tile + p * b_iDim_tile + 1
                 if has_wn_ahat
-                    patch.ibasis.data[2, v].ahat .= _get_wavenumber_ahat(patch, v, z_slot_base + 1 + p)
+                    _wn_spline(patch.ibasis, 2, v, k).ahat .= _get_wavenumber_ahat(patch, v, z_slot_base + 1 + p)
                 end
                 patch.spectral[pp1:pp1+b_iDim_patch-1, v] .=
-                    SAtransform(patch.ibasis.data[2, v],
+                    SAtransform(_wn_spline(patch.ibasis, 2, v, k),
                                 view(sharedSpectral, pp1:pp1+b_iDim_patch-1, v))
                 tile.spectral[tp1:tp1+b_iDim_tile-1, v] .=
                     patch.spectral[pp1+siL-1:pp1+siL+b_iDim_tile-2, v]
@@ -4152,10 +4155,10 @@ function splineTransform!(sharedSpectral::SharedArray{real},
                 pp1 = pp1 + b_iDim_patch
                 tp1 = tp1 + b_iDim_tile
                 if has_wn_ahat
-                    patch.ibasis.data[3, v].ahat .= _get_wavenumber_ahat(patch, v, z_slot_base + 2 + p)
+                    _wn_spline(patch.ibasis, 3, v, k).ahat .= _get_wavenumber_ahat(patch, v, z_slot_base + 2 + p)
                 end
                 patch.spectral[pp1:pp1+b_iDim_patch-1, v] .=
-                    SAtransform(patch.ibasis.data[3, v],
+                    SAtransform(_wn_spline(patch.ibasis, 3, v, k),
                                 view(sharedSpectral, pp1:pp1+b_iDim_patch-1, v))
                 tile.spectral[tp1:tp1+b_iDim_tile-1, v] .=
                     patch.spectral[pp1+siL-1:pp1+siL+b_iDim_tile-2, v]

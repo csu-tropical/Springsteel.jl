@@ -142,6 +142,13 @@ since `data` has fully specified type `Array{Spline1D, N}`.
   itself. Reusing level 1 for all three passes asserts `∂g/∂i = g` and corrupts
   the i-derivative slots at the boundary cell (measured: a 2500x jump in a
   gradient-wind residual). Levels 2 and 3 are filled by the caller.
+- `wn::Array{CubicBSpline.Spline1D, 3}`: per-wavenumber radial splines of a Fourier-azimuth
+  cylinder (RL, RLZ, RLR), indexed `[part - 1, k, variable]` with `part = 2` the cosine and
+  `part = 3` the sine fit of wavenumber `k ≥ 1`. Filled only when the grid sets
+  `wavenumber_cut`, `BCL_wavenumber` or `axis_regularity`: wavenumber `k`'s fit is then its
+  own spline (its own axis BC, and/or zero at the rings that cannot carry `k`). EMPTY (the
+  default) means every `k` uses `data[part, v]`, bitwise the transform without those keys.
+  Read it through `_wn_spline`.
 
 See also: [`FourierBasisArray`](@ref), [`ChebyshevBasisArray`](@ref),
 [`NoBasisArray`](@ref)
@@ -149,12 +156,34 @@ See also: [`FourierBasisArray`](@ref), [`ChebyshevBasisArray`](@ref),
 struct SplineBasisArray{N}
     data::Array{CubicBSpline.Spline1D, N}
     wall_du::Array{Float64, 4}
+    wn::Array{CubicBSpline.Spline1D, 3}
 end
+
+const _NO_WN_SPLINES = Array{CubicBSpline.Spline1D, 3}(undef, 0, 0, 0)
+
+SplineBasisArray{N}(data::Array{CubicBSpline.Spline1D, N}, wall_du::Array{Float64, 4}) where {N} =
+    SplineBasisArray{N}(data, wall_du, _NO_WN_SPLINES)
+SplineBasisArray(data::Array{CubicBSpline.Spline1D, N}, wall_du::Array{Float64, 4}) where {N} =
+    SplineBasisArray{N}(data, wall_du)
 
 # Default: no inhomogeneous wall data. Every existing construction site passes
 # only `data`, so they keep working and allocate nothing extra.
 SplineBasisArray(data::Array{CubicBSpline.Spline1D, N}) where {N} =
     SplineBasisArray{N}(data, Array{Float64,4}(undef, 0, 0, 0, 0))
+
+"""
+    _wn_spline(ib::SplineBasisArray, part, v, k) -> Spline1D
+
+The radial spline that solves (SA) the cosine (`part = 2`) or sine (`part = 3`) fit of
+wavenumber `k ≥ 1` of variable `v` on a Fourier-azimuth cylinder: `ib.data[part, v]`, or the
+per-wavenumber spline of `ib.wn` when the grid has one. SB (the B-vector) and SI (evaluation
+from A) do not depend on the choice; only the SA solve does. Wavenumber 0 is `ib.data[1, v]`.
+"""
+@inline function _wn_spline(ib::SplineBasisArray, part::Int, v::Int, k::Int)
+    wn = ib.wn
+    (k <= size(wn, 2)) || return @inbounds ib.data[part, v]
+    return @inbounds wn[part - 1, k, v]
+end
 
 """
     FourierBasisArray{N}

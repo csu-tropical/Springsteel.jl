@@ -315,7 +315,7 @@ function gridTransform(grid::_RLGrid, physical::Array{real}, spectral::Array{rea
 
             p1 = ((p - 1) * b_iDim) + 1
             p2 = p * b_iDim
-            ispR = grid.ibasis.data[2, v]
+            ispR = _wn_spline(grid.ibasis, 2, v, k)
             copyto!(ispR.b, view(spectral, p1:p2, v))
             if has_wn_ahat
                 ispR.ahat .= _get_wavenumber_ahat(grid, v, p)
@@ -333,7 +333,7 @@ function gridTransform(grid::_RLGrid, physical::Array{real}, spectral::Array{rea
 
             p1 = (p * b_iDim) + 1
             p2 = (p + 1) * b_iDim
-            ispI = grid.ibasis.data[3, v]
+            ispI = _wn_spline(grid.ibasis, 3, v, k)
             copyto!(ispI.b, view(spectral, p1:p2, v))
             if has_wn_ahat
                 ispI.ahat .= _get_wavenumber_ahat(grid, v, p + 1)
@@ -744,7 +744,7 @@ function gridTransform(grid::_RLZGrid, physical::Array{real}, spectral::Array{re
                     p1 = r2 + 1 + (p * b_iDim)
                     p2 = p1 + b_iDim - 1
 
-                    ispR = grid.ibasis.data[2, v]
+                    ispR = _wn_spline(grid.ibasis, 2, v, k)
                     copyto!(ispR.b, view(spectral, p1:p2, v))
                     if has_wn_ahat
                         ispR.ahat .= _get_wavenumber_ahat(grid, v, z_slot_base + 1 + p)
@@ -769,7 +769,7 @@ function gridTransform(grid::_RLZGrid, physical::Array{real}, spectral::Array{re
 
                     p1 = p2 + 1
                     p2 = p1 + b_iDim - 1
-                    ispI = grid.ibasis.data[3, v]
+                    ispI = _wn_spline(grid.ibasis, 3, v, k)
                     copyto!(ispI.b, view(spectral, p1:p2, v))
                     if has_wn_ahat
                         ispI.ahat .= _get_wavenumber_ahat(grid, v, z_slot_base + 1 + p + 1)
@@ -989,14 +989,14 @@ function regularGridTransform(grid::_RLGrid, r_pts::AbstractVector{Float64}, λ_
             p1c = (p - 1) * b_iDim + 1;  p2c = p       * b_iDim   # cosine block
             p1s =  p      * b_iDim + 1;  p2s = (p + 1) * b_iDim   # sine block
 
-            spc = grid.ibasis.data[2, v]
+            spc = _wn_spline(grid.ibasis, 2, v, k)
             spc.b .= view(grid.spectral, p1c:p2c, v)
             SAtransform!(spc)
             SItransform(spc,   r_vec, view(ak,    :, 2k))
             SIxtransform(spc,  r_vec, view(ak_r,  :, 2k))
             SIxxtransform(spc, r_vec, view(ak_rr, :, 2k))
 
-            sps = grid.ibasis.data[3, v]
+            sps = _wn_spline(grid.ibasis, 3, v, k)
             sps.b .= view(grid.spectral, p1s:p2s, v)
             SAtransform!(sps)
             SItransform(sps,   r_vec, view(ak,    :, 2k + 1))
@@ -1232,7 +1232,7 @@ function regularGridTransform(grid::_RLZGrid, r_pts::AbstractVector{Float64},
                 for k in 1:kDim_wn
                     p  = (k - 1) * 2            # RLZ convention: p = (k-1)*2
                     p1 = r2 + 1 + p * b_iDim;  p2 = p1 + b_iDim - 1
-                    spc = grid.ibasis.data[2, v]
+                    spc = _wn_spline(grid.ibasis, 2, v, k)
                     spc.b .= view(grid.spectral, p1:p2, v)
                     SAtransform!(spc)
                     if dr == 0; SItransform(spc,   r_vec, view(spline_vals, :, z_b, 2k))
@@ -1240,7 +1240,7 @@ function regularGridTransform(grid::_RLZGrid, r_pts::AbstractVector{Float64},
                     else;           SIxxtransform(spc, r_vec, view(spline_vals, :, z_b, 2k)); end
 
                     p1 = p2 + 1;  p2 = p1 + b_iDim - 1
-                    sps = grid.ibasis.data[3, v]
+                    sps = _wn_spline(grid.ibasis, 3, v, k)
                     sps.b .= view(grid.spectral, p1:p2, v)
                     SAtransform!(sps)
                     if dr == 0; SItransform(sps,   r_vec, view(spline_vals, :, z_b, 2k + 1))
@@ -1520,7 +1520,7 @@ function gridTransform(grid::_RLRGrid, physical::Array{real}, spectral::Array{re
                     p1 = r2 + 1 + (p * b_iDim)
                     p2 = p1 + b_iDim - 1
 
-                    ispR = grid.ibasis.data[2, v]
+                    ispR = _wn_spline(grid.ibasis, 2, v, k)
                     copyto!(ispR.b, view(spectral, p1:p2, v))
                     if has_wn_ahat
                         ispR.ahat .= _get_wavenumber_ahat(grid, v, z_slot_base + 1 + p)
@@ -1545,7 +1545,7 @@ function gridTransform(grid::_RLRGrid, physical::Array{real}, spectral::Array{re
 
                     p1 = p2 + 1
                     p2 = p1 + b_iDim - 1
-                    ispI = grid.ibasis.data[3, v]
+                    ispI = _wn_spline(grid.ibasis, 3, v, k)
                     copyto!(ispI.b, view(spectral, p1:p2, v))
                     if has_wn_ahat
                         ispI.ahat .= _get_wavenumber_ahat(grid, v, z_slot_base + 1 + p + 1)
@@ -1709,7 +1709,7 @@ function regularGridTransform(grid::_RLRGrid, r_pts::AbstractVector{Float64},
                 for k in 1:kDim_wn
                     p  = (k - 1) * 2
                     p1 = r2 + 1 + p * b_iDim;  p2 = p1 + b_iDim - 1
-                    spc = grid.ibasis.data[2, v]
+                    spc = _wn_spline(grid.ibasis, 2, v, k)
                     spc.b .= view(grid.spectral, p1:p2, v)
                     SAtransform!(spc)
                     if dr == 0; SItransform(spc,   r_vec, view(spline_vals, :, z_b, 2k))
@@ -1717,7 +1717,7 @@ function regularGridTransform(grid::_RLRGrid, r_pts::AbstractVector{Float64},
                     else;           SIxxtransform(spc, r_vec, view(spline_vals, :, z_b, 2k)); end
 
                     p1 = p2 + 1;  p2 = p1 + b_iDim - 1
-                    sps = grid.ibasis.data[3, v]
+                    sps = _wn_spline(grid.ibasis, 3, v, k)
                     sps.b .= view(grid.spectral, p1:p2, v)
                     SAtransform!(sps)
                     if dr == 0; SItransform(sps,   r_vec, view(spline_vals, :, z_b, 2k + 1))

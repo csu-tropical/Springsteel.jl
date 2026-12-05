@@ -567,7 +567,7 @@ function _fill_payload_reused_2d!(border::Array{Float64,3},
 
             # Real
             p1_r = (p - 1) * b_iDim_p + 1
-            spline_real = primary.ibasis.data[2, v]
+            spline_real = _wn_spline(primary.ibasis, 2, v, k)
             copyto!(spline_real.b, 1, primary.spectral, spec_col_off + p1_r, b_iDim_p)
             CubicBSpline.SAtransform!(spline_real)
             _extract_primary_coeffs!(sx, spline_real, meta.primary_node_indices)
@@ -578,7 +578,7 @@ function _fill_payload_reused_2d!(border::Array{Float64,3},
 
             # Imag
             p1_i = p * b_iDim_p + 1
-            spline_imag = primary.ibasis.data[3, v]
+            spline_imag = _wn_spline(primary.ibasis, 3, v, k)
             copyto!(spline_imag.b, 1, primary.spectral, spec_col_off + p1_i, b_iDim_p)
             CubicBSpline.SAtransform!(spline_imag)
             _extract_primary_coeffs!(sx, spline_imag, meta.primary_node_indices)
@@ -629,7 +629,7 @@ function _fill_payload_reused_3d!(border::Array{Float64,3},
 
                 # Real
                 p1_r = r2 + 1 + p * b_iDim_p
-                spline_real = primary.ibasis.data[2, v]
+                spline_real = _wn_spline(primary.ibasis, 2, v, k)
                 copyto!(spline_real.b, 1, primary.spectral, spec_col_off + p1_r, b_iDim_p)
                 CubicBSpline.SAtransform!(spline_real)
                 _extract_primary_coeffs!(sx, spline_real, meta.primary_node_indices)
@@ -641,7 +641,7 @@ function _fill_payload_reused_3d!(border::Array{Float64,3},
 
                 # Imag
                 p1_i = p1_r + b_iDim_p
-                spline_imag = primary.ibasis.data[3, v]
+                spline_imag = _wn_spline(primary.ibasis, 3, v, k)
                 copyto!(spline_imag.b, 1, primary.spectral, spec_col_off + p1_i, b_iDim_p)
                 CubicBSpline.SAtransform!(spline_imag)
                 _extract_primary_coeffs!(sx, spline_imag, meta.primary_node_indices)
@@ -1401,12 +1401,25 @@ function _create_chain(config::Dict{Symbol, Any})
         if offsets[k] > 0
             gp_kwargs[:patchOffsetL] = offsets[k]
         end
+        k == 1 && _fill_axis_wavenumber_kwargs!(gp_kwargs, config)
         _fill_shared_axis_kwargs!(gp_kwargs, config, geometry, vars)
         gp = SpringsteelGridParameters(; gp_kwargs...)
         push!(grids, createGrid(gp))
     end
 
     return PatchChain(grids)
+end
+
+# The axis treatment of the Fourier-azimuth cylinders (`wavenumber_cut`, `BCL_wavenumber`,
+# `axis_regularity`) goes to the FIRST patch only: it is the one whose left edge carries the
+# user's BCL (the axis, when the chain or nest starts at r = 0). Every other patch's left edge
+# is an interface with an inhomogeneous R3X BC, which those keys refuse; their wavenumber fits
+# stay ordinary.
+function _fill_axis_wavenumber_kwargs!(gp_kwargs::Dict{Symbol,Any}, config::Dict{Symbol,Any})
+    for key in (:wavenumber_cut, :BCL_wavenumber, :axis_regularity)
+        haskey(config, key) && (gp_kwargs[key] = config[key])
+    end
+    return gp_kwargs
 end
 
 # ── Embedded factory ──────────────────────────────────────────────────────
@@ -1490,6 +1503,7 @@ function _create_embedded(config::Dict{Symbol, Any})
         if offsets[k] > 0
             gp_kwargs[:patchOffsetL] = offsets[k]
         end
+        k == 1 && _fill_axis_wavenumber_kwargs!(gp_kwargs, config)
         _fill_shared_axis_kwargs!(gp_kwargs, config, geometry, vars)
         gp = SpringsteelGridParameters(; gp_kwargs...)
         push!(grids, createGrid(gp))
