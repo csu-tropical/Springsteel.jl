@@ -23,7 +23,7 @@ using LinearAlgebra: nullspace, norm
     # ── Spline layer ───────────────────────────────────────────────────────────────────────
     @testset "spline: zero_mish_left = $n is the constrained least-squares fit, BCs $(bcl)|$(bcr), mubar $mb, $w" for
             n in (1, 2, 4, 7), (bcl, bcr) in ((R0, R0), (R1T1, R1T1), (R1T0, R1T0), (R1T2, R1T1),
-                                             (R2T10, R0), (R3, R1T0)),
+                                             (R2T10, R0), (R3, R1T0), (R1T1, R2T10)),
             mb in (1, 3, 4), w in (:none, :radial)
         kw = (; xmin = 0.0, xmax = XMAX, num_cells = NC, mubar = mb, BCL = bcl, BCR = bcr, weight = w)
         s0 = Spline1D(SplineParameters(; kw...))
