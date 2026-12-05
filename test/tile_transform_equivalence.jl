@@ -162,6 +162,12 @@ include(joinpath(@__DIR__, "helpers", "tile_reference_v130.jl"))
                 BCL = Dict("default" => CB.R0), BCR = Dict("default" => CB.R1T0),
                 BCU = Dict("default" => CB.R1T1), BCD = Dict("default" => CB.R0),
                 BCB = Dict("default" => CB.R1T0), BCT = Dict("default" => CB.R0))
+        # Measured behind a function barrier: `t1.spectral` evaluated at test (global) scope
+        # is a dynamic getproperty that, on Julia 1.10, boxes a heap copy of the whole
+        # immutable grid struct (400 B at v1.3.0, 448 B once v1.4.0 added the axis keys).
+        # That is the test's own allocation, not the transform's.
+        alloc_chunked(t, ph, sp) = @allocated Springsteel._tileTransform_chunked!(t, ph, sp, 1)
+        alloc_public(sh, t, ph, sp) = @allocated tileTransform!(sh, t, ph, sp)
         nalloc = 0; nalloc_pub = 0; nbad = 0
         for geom in ("RiRk", "RRR", "RLR")
             patch = fill_patch!(createGrid(mk(geom)), 3)
@@ -176,8 +182,10 @@ include(joinpath(@__DIR__, "helpers", "tile_reference_v130.jl"))
                 Springsteel._tileTransform_chunked!(t1, ph, t1.spectral, 1)
                 tileTransform!(shared, t1, ph, t1.spectral)
             end
-            nalloc += @allocated Springsteel._tileTransform_chunked!(t1, ph, t1.spectral, 1)
-            Threads.nthreads() == 1 && (nalloc_pub += @allocated tileTransform!(shared, t1, ph, t1.spectral))
+            sp1 = t1.spectral
+            alloc_chunked(t1, ph, sp1); alloc_public(shared, t1, ph, sp1)
+            nalloc += alloc_chunked(t1, ph, sp1)
+            Threads.nthreads() == 1 && (nalloc_pub += alloc_public(shared, t1, ph, sp1))
 
             # tileTransform! called from inside a threaded loop over tiles must still be
             # correct (nested @threads), and match the serial reference bitwise
@@ -188,11 +196,8 @@ include(joinpath(@__DIR__, "helpers", "tile_reference_v130.jl"))
             end
             nbad += sum(nmis(outs[n], refs[n]) for n in eachindex(tiles))
         end
-        # Zero on Julia >= 1.11. On 1.10 the v1.3.0 methods themselves allocate 400 B per
-        # call (constant in grid size, measured on 1.10.12), and so do these: no regression.
-        nmax = VERSION >= v"1.11" ? 0 : 3 * 400
-        @test nalloc <= nmax
-        @test nalloc_pub <= nmax
+        @test nalloc == 0
+        @test nalloc_pub == 0
         @test nbad == 0
     end
 end
