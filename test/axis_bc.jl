@@ -192,6 +192,36 @@
         end
     end
 
+    @testset "multipatch chain: the keys go to the axis patch; the outer patch stays ordinary" begin
+        config = Dict{Symbol,Any}(
+            :topology   => :chain,
+            :geometry   => "RL",
+            :boundaries => [0.0, 12.0e3, 24.0e3],
+            :cells      => 8,
+            :vars       => Dict("u" => 1, "v" => 2),
+            :BCL        => Dict("u" => R1T0, "v" => R1T0),
+            :BCR        => Dict("u" => R0, "v" => R0),
+            :axis_regularity => Dict("u" => :vector, "v" => :vector),
+            :wavenumber_cut  => Dict("default" => :ring_zeros))
+        mg = createMultiGrid(config)
+        p1, p2 = mg.mpg.patches
+        @test p1.params.axis_regularity == config[:axis_regularity] && !isempty(p1.ibasis.wn)
+        @test isempty(p2.params.axis_regularity) && isempty(p2.ibasis.wn)
+        for p in mg.mpg.patches
+            pts = getGridpoints(p)
+            for i in 1:size(pts, 1)
+                p.physical[i, 1, 1] = U * cos(pts[i, 2] - λ0)
+                p.physical[i, 2, 1] = -U * sin(pts[i, 2] - λ0)
+            end
+        end
+        spectralTransform!(mg)
+        multiGridTransform!(mg)
+        for p in mg.mpg.patches
+            pts = getGridpoints(p)
+            @test maximum(abs(p.physical[i, 1, 1] - U * cos(pts[i, 2] - λ0)) for i in 1:size(pts, 1)) < 1e-10 * U
+        end
+    end
+
     @testset "refusals" begin
         @test_throws ArgumentError _grid("RL"; axis = Dict("u" => :vector), bclw = Dict("u" => Dict(1 => R1T1)))
         @test_throws ArgumentError _grid("RL"; axis = Dict("u" => :tensor))
