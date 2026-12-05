@@ -7,6 +7,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-04
+
+### Added
+
+- **Radially weighted Galerkin spline transform: `SplineParameters.weight` and
+  `SpringsteelGridParameters.i_weight`** (`:none`, the default, or `:radial`). `:radial`
+  reads the spline coordinate as a radius and fits in the cylindrical metric, minimising
+  `Σ W r (u − f)² + ε_q ∫ r (u‴)² dr`, so with the test function `ψ = 1` (in the space
+  under R0, R1T1, R1T2) the transform preserves `∫ f r dr` exactly. Unweighted, that
+  needs `ψ = r` in the space, which a zero-gradient (R1T1) axis or wall removes: the old
+  fit did not conserve the mass of a cylinder. The weight enters the SB projection and the
+  `(P + Q)` Gram (so the R3X/R1T1X `ahat` path and the positivity limiter's mass weights
+  follow); the evaluation and the integration operators are unchanged.
+  `i_weight` is accepted on the R, RZ and RiRk grids (an axisymmetric cylinder read off a
+  Cartesian spline-i grid) and on the Fourier-azimuth cylinders RL, RLZ and RLR, where
+  every radial spline takes it: wavenumber 0 and the cosine and sine parts of every `k`.
+  By ring Parseval the fit in the cylindrical metric decouples into one radial fit per
+  wavenumber and part with the same weight, so the refit is one projection, self-adjoint
+  in `Σ W r (2π/N) f g`; wavenumber 0 carries `∫ f r dr dλ`. It is carried by tiles,
+  `_update_gp` and sub-grids. The spherical and the Cartesian 2-D/3-D spline grids refuse
+  it, as do periodic BCs and `xmin < 0`. `:none` is bitwise the old transform on every
+  grid, and its parameter hash is unchanged.
+
+- **Wavenumber cut of the cylinder radial fits: `wavenumber_cut = Dict(var => :ring_zeros)`**
+  (RL, RLZ, RLR; per variable with a `"default"` key; `:none`, the default, is the old
+  transform). Ring `i` carries the wavenumbers `k ≤ patchOffsetL + i`, but wavenumber `k`'s
+  radial spline was nonzero at the rings that cannot carry it, so the ring-summed radial flux
+  divergence of a product did not telescope and the regular-grid / unstructured evaluation
+  disagreed with the grid at the inner rings. `:ring_zeros` constrains that spline to vanish
+  (to rounding) at exactly those ring radii. Measured: the flux divergence of a product
+  telescopes to 1e-15 at `mubar = 4` (1e-5 … 5e-9 without; at `mubar = 3` the Gauss-3 defect
+  remains, up to 2.9× today's), off-grid evaluation agrees with the grid to 1e-12
+  at every ring, the global error of `r^k cos kλ` fields (k = 0 … 8) and of a displaced
+  Gaussian is today's, and within the first cells of each `k ≥ 3` the spline lags its data
+  (near-axis error up to 75× today's on the tiny `r^k` amplitude there). Implemented as
+  `CubicBSpline.SplineParameters(zero_mish_left = n)`: an equality-constrained fit whose solve
+  stays banded (the banded factor of the reversed open-form matrix, shared by every `n`, plus a
+  dense head of at most 3 × 3); each wavenumber's spline shares Γ, the `(P + Q)` matrix and its
+  variable's working buffers, so a 300-cell RL grid with ragged truncation takes 3.5 MiB of
+  i-basis instead of 1.7 MiB (the `:ring_knot` prototype took 946 MB), and `gridTransform!`
+  costs the same. B-vectors, halos and checkpoints are unchanged. Refused on other geometries,
+  with an inhomogeneous left BC, and when the constrained rings reach the cells of an
+  inhomogeneous right BC.
+- **Per-wavenumber axis boundary condition on RL, RLZ, RLR: `BCL_wavenumber` and
+  `axis_regularity`.** The left BC of a variable was applied to every wavenumber's radial
+  spline. `BCL_wavenumber = Dict(var => Dict(m => BC, ...))` sets it by wavenumber (entry `m`
+  applies from `m` up to the next key; below the smallest key the variable's `BCL` stays; `m = 0`
+  replaces the wavenumber-0 spline's BC), and `axis_regularity = Dict(var => :scalar | :vector)`
+  is the regularity table at `r = 0`: a scalar `m = 0` zero slope, `m = 1` zero value, `|m| ≥ 2`
+  zero value and slope (R2T10); a polar vector component `m = 0` zero value, `|m| = 1` zero slope
+  with a free value, `|m| ≥ 2` zero value. The exact `|m| = 1` vector condition also couples
+  `u_r` and `u_λ`, which a per-variable BC cannot express. Measured on RL, RLZ, RLR (16 and 32
+  cells, both weights): a uniform flow across the axis, lost under a Dirichlet `u, v` (error
+  0.64–1.0 `U`), is reproduced to 4e-15 `U` with `:vector`; `r cos λ` under a Neumann scalar BC
+  (error 4e-3–2e-2) to 3e-15 with `:scalar`. Combined with `:ring_zeros`, a
+  scalar's `|m| ≥ 2` R2T10 plus the ring zeros over-constrain the first cell and cost near-axis
+  accuracy (O(Δ²), 28× at `m = 2`). Memory: one extra spline template per extra BC class
+  (6.4 MiB of i-basis instead of 1.7 MiB at 300 cells for a vector and a scalar variable).
+  Homogeneous BCs only; refused with an inhomogeneous `BCL`. A variable sets one of the two keys.
+- All three keys are carried by tiles, `_update_gp` and sub-grids; the multipatch builders give
+  them to the first patch (whose left edge is the user's `BCL`), since the interface BC of every
+  other patch is inhomogeneous. Left unset, every transform, regular-grid and unstructured
+  evaluation and tile path is bitwise the one before them (checked over 112 arrays on all 11
+  spline grids against ecc2f1b).
+
+### Fixed
+
+- **Behaviour correction: `regularGridTransform` on RL, RLZ, RLR (and SL, SLZ, SLR) mirrored
+  every odd-in-λ component.** The ring transform is FFTW half-complex, whose imaginary slot
+  holds minus the sine amplitude; the analytic reconstruction added it, so the regular-grid
+  output (values and every derivative slot) was `f(r, −λ)` instead of `f(r, λ)`: an error of
+  1.08 for `(r/R) sin λ`, 2.0 on the sphere. `evaluate_unstructured` and the ring inverse were
+  already correct. Regular-grid NetCDF output of asymmetric fields changes accordingly; output
+  written before is the mirror image (`f_old(λ) = f_new(−λ)`, bitwise). No existing test
+  encoded the wrong sign (they used cosine-only fields or `λ = 0`).
+
 ## [1.3.1] - 2026-11-28
 
 ### Changed
@@ -698,7 +774,8 @@ mixed CubicBSpline / Fourier / Chebyshev bases, the solver framework, grid-to-gr
 interpolation, spectral filtering, multi-patch grid connections, basis-template
 caching, and grid relocation. See the Git tag history for releases prior to 1.1.0.
 
-[Unreleased]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.3.1...HEAD
+[Unreleased]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.1.0...v1.2.0

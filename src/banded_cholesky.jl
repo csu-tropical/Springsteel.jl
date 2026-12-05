@@ -82,6 +82,34 @@ struct DenseSplineFactor <: AbstractSplineFactor
     F::Cholesky{Float64, Matrix{Float64}}
 end
 
+"""
+    PointConstrainedFactor <: AbstractSplineFactor
+
+Solver of the open-form system `Γ(P+Q)Γᵀ c = g` restricted to the coefficients whose spline
+VANISHES at a set of leading mish points (`SplineParameters.zero_mish_left`). It is the
+minimiser of the ordinary fit over that subspace, a linear map `g → c`, so it slots into
+`SAtransform!` (and every other caller of `ldiv!(out, F, g)`) in place of the banded factor.
+
+The point constraints touch only the first `h0` interior coefficients (the "head"). Their null
+space is parametrised as `c[1:z] = 0`, `c[z+1:h0] = Zw * y` (`d ≤ 3` columns, see
+`_point_constrained_factor`), and the remaining "tail" `c[h0+1:n]` is free. In the ordering
+(tail reversed, y) the reduced matrix is banded except for a `d × 3` coupling and a `d × d`
+dense head block, so its Cholesky factor is the leading `n - h0` columns of the banded factor
+`Lrev` of the REVERSED full matrix (shared by every constrained spline of one parameter set:
+a leading principal block's factor is the leading block of the factor) plus `L21` and `L22`.
+Storage per constrained spline: `(h0 - z) × d + 3d + d²` numbers.
+"""
+struct PointConstrainedFactor <: AbstractSplineFactor
+    n::Int                    # interior (open-form) dimension
+    z::Int                    # leading interior coefficients held at exactly zero
+    h0::Int                   # head = 1:h0; window = z+1:h0; tail = h0+1:n
+    d::Int                    # null-space dimension of the head (0 ≤ d ≤ 3)
+    Zw::Matrix{Float64}       # (h0 - z) × d, orthonormal columns
+    Lrev::BandedCholesky3     # banded factor of the reversed full open-form matrix (shared)
+    L21::Matrix{Float64}      # d × mq coupling, column q ↔ tail coefficient h0 + mq + 1 - q
+    L22::Matrix{Float64}      # d × d lower Cholesky factor of the head's Schur complement
+end
+
 # ── Constructors ────────────────────────────────────────────────────────────
 
 """
@@ -256,6 +284,83 @@ function LinearAlgebra.ldiv!(out::AbstractVector{Float64},
                               b::AbstractVector{Float64})
     copyto!(out, b)
     ldiv!(F.F, out)
+    return out
+end
+
+"""
+    LinearAlgebra.ldiv!(out, F::PointConstrainedFactor, g) -> out
+
+Constrained solve (see `PointConstrainedFactor`). Allocation-free and free of shared
+mutable state (the factor is shared through the spline-template cache): the tail is solved in
+place in `out[h0+1:n]` through the reversed index map, and the `d ≤ 3` head unknowns live in
+locals. `out` and `g` may not alias.
+"""
+function LinearAlgebra.ldiv!(out::AbstractVector{Float64},
+                              F::PointConstrainedFactor,
+                              g::AbstractVector{Float64})
+    n, z, h0, d = F.n, F.z, F.h0, F.d
+    m  = n - h0
+    L  = F.Lrev.L
+    Zw = F.Zw; L21 = F.L21; L22 = F.L22
+    mq = size(L21, 2)
+    nw = h0 - z
+    # 1. forward solve on the tail, reversed: rev index i ↔ coefficient n + 1 - i
+    @inbounds for i in 1:m
+        s = g[n + 1 - i]
+        for k in max(1, i - 3):(i - 1)
+            s -= L[1 + i - k, k] * out[n + 1 - k]
+        end
+        out[n + 1 - i] = s / L[1, i]
+    end
+    # 2. head: r = Zwᵀ g[window] − L21 u_tail, then L22 L22ᵀ y = r
+    y1 = 0.0; y2 = 0.0; y3 = 0.0
+    @inbounds if d > 0
+        r1 = 0.0; r2 = 0.0; r3 = 0.0
+        for p in 1:nw
+            gp = g[z + p]
+            r1 += Zw[p, 1] * gp
+            d > 1 && (r2 += Zw[p, 2] * gp)
+            d > 2 && (r3 += Zw[p, 3] * gp)
+        end
+        for q in 1:mq
+            uq = out[h0 + mq + 1 - q]
+            r1 -= L21[1, q] * uq
+            d > 1 && (r2 -= L21[2, q] * uq)
+            d > 2 && (r3 -= L21[3, q] * uq)
+        end
+        u1 = r1 / L22[1, 1]
+        u2 = d > 1 ? (r2 - L22[2, 1] * u1) / L22[2, 2] : 0.0
+        u3 = d > 2 ? (r3 - L22[3, 1] * u1 - L22[3, 2] * u2) / L22[3, 3] : 0.0
+        y3 = d > 2 ? u3 / L22[3, 3] : 0.0
+        y2 = d > 1 ? (u2 - (d > 2 ? L22[3, 2] * y3 : 0.0)) / L22[2, 2] : 0.0
+        y1 = (u1 - (d > 1 ? L22[2, 1] * y2 : 0.0) - (d > 2 ? L22[3, 1] * y3 : 0.0)) / L22[1, 1]
+        # 3. tail right-hand side of the backward solve: u_tail − L21ᵀ y
+        for q in 1:mq
+            t = L21[1, q] * y1
+            d > 1 && (t += L21[2, q] * y2)
+            d > 2 && (t += L21[3, q] * y3)
+            out[h0 + mq + 1 - q] -= t
+        end
+    end
+    # 4. backward solve on the tail, reversed
+    @inbounds for i in m:-1:1
+        s = out[n + 1 - i]
+        for k in (i + 1):min(m, i + 3)
+            s -= L[1 + k - i, i] * out[n + 1 - k]
+        end
+        out[n + 1 - i] = s / L[1, i]
+    end
+    # 5. head coefficients: zeros, then the window Zw y
+    @inbounds for i in 1:z
+        out[i] = 0.0
+    end
+    @inbounds for p in 1:nw
+        t = 0.0
+        d > 0 && (t += Zw[p, 1] * y1)
+        d > 1 && (t += Zw[p, 2] * y2)
+        d > 2 && (t += Zw[p, 3] * y3)
+        out[z + p] = t
+    end
     return out
 end
 

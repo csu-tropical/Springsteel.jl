@@ -243,6 +243,29 @@ Immutable parameter struct (using `@kwdef`) for a 1D cubic B-spline basis.
 - `DXrecip::Float64`: Reciprocal of `DX`, precomputed for efficiency
 - `bDim::Int64`: Number of spectral coefficients, computed as `num_cells + 3`
 - `mishDim::Int64`: Total physical (mish) gridpoints, computed as `num_cells * mubar`
+- `weight::Symbol`: Metric weight `w(x)` of the least-squares fit (default `:none`, `w ≡ 1`).
+  `:radial` reads `x` as a radius (`xmin ≥ 0`) and fits in the cylindrical metric, `w(x) = x`:
+  the transform minimises ``\\sum_g W_g w_g (u_g - f_g)^2 + \\varepsilon_q \\int w\\,(u^{(3)})^2 dx``,
+  so its normal equations with the test function ``\\psi = 1`` (in the space under R0, R1T1,
+  R1T2) preserve the weighted quadrature integral ``\\sum_g W_g x_g f_g = \\int f\\, r\\, dr``
+  exactly -- the mass of an axisymmetric field. Unweighted, that would need ``\\psi = x`` in the
+  space, which a zero-gradient (R1T1) end excludes. The weight enters the SB projection and the
+  `(P + Q)` Gram matrix (so the R3X/R1T1X `ahat` path and the positivity limiter, whose mass
+  weights are the basis integrals, are weighted consistently) and nothing else: the SI
+  evaluation is unchanged, and the integration operator (`P⁽¹⁾`, `SBxtransform`, `SIInt*`) stays
+  unweighted, a separate projection of its own. Periodic BCs are refused with `:radial`.
+- `zero_mish_left::Int64`: Number of leading mish points at which the spline is constrained to
+  VANISH (default `0`, the ordinary spline). The SA solve then minimises the same functional
+  over the BC space intersected with ``\\{u : u(x_g) = 0,\\ g = 1 \\ldots n\\}`` (an equality-
+  constrained fit; see `PointConstrainedFactor`), so the reconstruction is zero, to rounding, at
+  those points and the fit elsewhere is the best one that is. Only the open-form `(P + Q)` solve
+  changes: SB, SI, Γ, the `(P + Q)` matrix and the integration operator are the unconstrained
+  spline's and are shared with it, and the banded solve is kept (a ``\\le 3``-dimensional dense
+  head on the banded factor). Used for the radial fit of a Fourier wavenumber on the cylinders,
+  whose innermost rings cannot carry it (`SpringsteelGridParameters.wavenumber_cut = :ring_zeros`).
+  Refused with PERIODIC BCs, with an inhomogeneous left BC (R3X, R1T1X: their `ahat` would
+  re-add content at the constrained points) and when the constrained points reach the cells
+  carrying an inhomogeneous right BC. A positivity bound cannot be installed on such a spline.
 
 # Example
 ```julia
@@ -277,12 +300,15 @@ Base.@kwdef struct SplineParameters
     DXrecip::real = 1.0/DX
     bDim::int = num_cells + 3
     mishDim::int = num_cells * mubar
+    weight::Symbol = :none
+    zero_mish_left::int = 0
 end
 
 function Base.:(==)(a::SplineParameters, b::SplineParameters)
     a.xmin == b.xmin && a.xmax == b.xmax && a.num_cells == b.num_cells &&
     a.mubar == b.mubar && a.quadrature == b.quadrature && a.l_q == b.l_q &&
-    a.BCL == b.BCL && a.BCR == b.BCR
+    a.BCL == b.BCL && a.BCR == b.BCR && a.weight == b.weight &&
+    a.zero_mish_left == b.zero_mish_left
 end
 
 function Base.hash(sp::SplineParameters, h::UInt)
@@ -290,6 +316,10 @@ function Base.hash(sp::SplineParameters, h::UInt)
     for f in (sp.xmin, sp.xmax, sp.num_cells, sp.mubar, sp.quadrature, sp.l_q, sp.BCL, sp.BCR)
         h = hash(f, h)
     end
+    # the default weight leaves the hash of every existing parameter set unchanged
+    sp.weight === :none || (h = hash(sp.weight, h))
+    # likewise the default zero_mish_left
+    sp.zero_mish_left == 0 || (h = hash((:zero_mish_left, sp.zero_mish_left), h))
     return h
 end
 
@@ -306,8 +336,35 @@ function _validate_spline_params(sp::SplineParameters)
             "Gauss-Legendre tables only available for mubar 1–$(_MAX_GAUSS_MUBAR), got $(sp.mubar). " *
             "Use quadrature=:regular for larger mubar."))
     end
+    if sp.weight ∉ (:none, :radial)
+        throw(ArgumentError("Unknown spline weight: $(sp.weight). Use :none or :radial."))
+    end
+    if sp.weight === :radial
+        sp.xmin < 0.0 && throw(ArgumentError(
+            "weight = :radial reads x as a radius and needs xmin ≥ 0, got xmin = $(sp.xmin)"))
+        (sp.BCL == PERIODIC || sp.BCR == PERIODIC) && throw(ArgumentError(
+            "weight = :radial is refused with PERIODIC boundary conditions (a radius is not periodic)"))
+    end
+    if sp.zero_mish_left != 0
+        (0 <= sp.zero_mish_left <= sp.mishDim) || throw(ArgumentError(
+            "zero_mish_left must be in 0:mishDim = 0:$(sp.mishDim), got $(sp.zero_mish_left)"))
+        (sp.BCL == PERIODIC || sp.BCR == PERIODIC) && throw(ArgumentError(
+            "zero_mish_left > 0 is refused with PERIODIC boundary conditions"))
+        (haskey(sp.BCL, "R3X") || haskey(sp.BCL, "X1")) && throw(ArgumentError(
+            "zero_mish_left > 0 is refused with an inhomogeneous BCL (R3X / R1T1X): its ahat " *
+            "would re-add content at the constrained points"))
+        rR = _bc_rank_rows(sp.BCR, :right)
+        (rR !== nothing && sp.num_cells < rR[1]) && throw(ArgumentError(
+            "zero_mish_left > 0 needs num_cells ≥ the right BC's rank $(rR[1]), got $(sp.num_cells)"))
+    end
     _validate_bc_cell_count(sp)
 end
+
+# The quadrature factor of the mish/quadrature point `x` with Gauss weight `qw`: `DX·qw` for the
+# unweighted fit (the exact expression the transforms always used, so `:none` is bitwise the old
+# transform) and `DX·qw·x` for the cylindrical-metric fit.
+@inline _wq(sp::SplineParameters, qw, x) =
+    sp.weight === :radial ? (sp.DX * qw) * x : sp.DX * qw
 
 # Rank of a cubic-spline BC (coefficients it slaves) and the number of free-coefficient rows
 # of Γ its slaved coefficients are written in, as built by `GammaBC` / `calcGammaBC`:
@@ -617,7 +674,7 @@ struct Spline1D
     quadweights::Vector{real}
     gammaBC::GammaBC
     pq::Symmetric{Float64, Matrix{Float64}}
-    pqFactor::Union{BandedCholesky3, DenseSplineFactor}
+    pqFactor::Union{BandedCholesky3, DenseSplineFactor, PointConstrainedFactor}
     p1::Symmetric{Float64, Matrix{Float64}}
     p1Factor::Union{BandedCholesky3, DenseSplineFactor}
     mishPoints::Vector{real}
@@ -865,8 +922,9 @@ function calcPQfactor(sp::SplineParameters, gammaBC::AbstractMatrix{real})
                     qm1 = basis(sp, m1, x, 3)
                     pm2 = basis(sp, m2, x, 0)
                     qm2 = basis(sp, m2, x, 3)
-                    P[mi1,mi2] += sp.DX * qwts[mu] * pm1 * pm2
-                    Q[mi1,mi2] += sp.DX * qwts[mu] * eps_q * qm1 * qm2
+                    wq = _wq(sp, qwts[mu], x)
+                    P[mi1,mi2] += wq * pm1 * pm2
+                    Q[mi1,mi2] += wq * eps_q * qm1 * qm2
                 end
             end
         end
@@ -1036,7 +1094,7 @@ struct _SplineTemplate
     quadweights::Vector{real}
     gammaBC::GammaBC
     pq::Symmetric{Float64, Matrix{Float64}}
-    pqFactor::Union{BandedCholesky3, DenseSplineFactor}
+    pqFactor::Union{BandedCholesky3, DenseSplineFactor, PointConstrainedFactor}
     p1::Symmetric{Float64, Matrix{Float64}}
     p1Factor::Union{BandedCholesky3, DenseSplineFactor}
     mishPoints::Vector{real}
@@ -1096,6 +1154,7 @@ function _build_mish_weights(sp::SplineParameters, points::Vector{real})
 end
 
 function _get_spline_template(sp::SplineParameters)
+    sp.zero_mish_left > 0 && return _get_constrained_template(sp)
     lock(_SPLINE_CACHE_LOCK) do
         get!(_SPLINE_TEMPLATE_CACHE, sp) do
             _build_spline_template(sp)
@@ -1106,7 +1165,190 @@ end
 function _clear_spline_cache!()
     lock(_SPLINE_CACHE_LOCK) do
         empty!(_SPLINE_TEMPLATE_CACHE)
+        empty!(_REVERSED_OPEN_CACHE)
     end
+end
+
+# ── Point-constrained splines (`zero_mish_left > 0`) ─────────────────────────────────────────
+#
+# The constrained spline shares everything with the unconstrained one of the same parameters
+# (Γ, the dense `pq` / `p1`, the integration factor, the mish, the SB matrix and the SI
+# weights) and differs only in its open-form solve, a `PointConstrainedFactor`. One banded
+# factor of the REVERSED open-form matrix per unconstrained parameter set serves every
+# constrained spline built on it; it is cached here, beside the template cache.
+
+_without_zero_mish(sp::SplineParameters) = SplineParameters(
+    xmin = sp.xmin, xmax = sp.xmax, num_cells = sp.num_cells, mubar = sp.mubar,
+    quadrature = sp.quadrature, l_q = sp.l_q, BCL = sp.BCL, BCR = sp.BCR, weight = sp.weight)
+
+# (open-form matrix Γ(P+Q)Γᵀ as a sparse band, banded factor of its index reversal)
+const _REVERSED_OPEN_CACHE = Dict{SplineParameters, Tuple{SparseMatrixCSC{Float64,Int}, BandedCholesky3}}()
+
+function _reversed_open_factor(t::_SplineTemplate)
+    Γ = sparse(Matrix{real}(t.gammaBC))
+    PQ = sparse(Matrix{real}(t.pq))
+    A = Γ * PQ * Γ'
+    A = (A + A') ./ 2                       # exact symmetry for the factorisation
+    n = size(A, 1)
+    Arev = Matrix{Float64}(A[n:-1:1, n:-1:1])
+    return (A, cholesky_banded3(Symmetric(Arev, :L)))
+end
+
+function _get_constrained_template(sp::SplineParameters)
+    lock(_SPLINE_CACHE_LOCK) do
+        t = get(_SPLINE_TEMPLATE_CACHE, sp, nothing)
+        t === nothing || return t
+        _validate_spline_params(sp)
+        bsp = _without_zero_mish(sp)
+        base = _get_spline_template(bsp)           # reentrant lock; not inside a get!
+        rev = get(_REVERSED_OPEN_CACHE, bsp, nothing)
+        if rev === nothing
+            rev = _reversed_open_factor(base)
+            _REVERSED_OPEN_CACHE[bsp] = rev
+        end
+        F = _point_constrained_factor(sp, base.mishPoints, rev[1], rev[2])
+        t = _SplineTemplate(sp, base.quadpoints, base.quadweights, base.gammaBC, base.pq, F,
+                            base.p1, base.p1Factor, base.mishPoints, base._sb_matrix,
+                            base._mish_weights)
+        _SPLINE_TEMPLATE_CACHE[sp] = t
+        return t
+    end
+end
+
+# Orthonormal basis of the null space of C (r × q), relative rank tolerance.
+function _nullspace_basis(C::AbstractMatrix{Float64})
+    q = size(C, 2)
+    (q == 0 || size(C, 1) == 0) && return Matrix{Float64}(I, q, q)
+    F = svd(C; full = true)
+    smax = isempty(F.S) ? 0.0 : maximum(F.S)
+    rk = count(σ -> σ > 1e-9 * smax, F.S)
+    return Matrix(F.V[:, (rk + 1):q])
+end
+
+"""
+    _point_constrained_factor(sp, mishPoints, A, Lrev) -> PointConstrainedFactor
+
+Build the constrained solve of `sp` (`sp.zero_mish_left = L > 0`): the fit over the BC space
+with the spline zero at mish points `1:L`.
+
+The admissible coefficients are found cell by cell in the full (a-) coefficient space, keeping
+an orthonormal basis `B` of the vectors on coefficients `1:c+3` (nodes `-1 … c+1`) that satisfy
+the left BC and every constraint in cells `0 … c-1`. Cell `c` adds the coefficient of node
+`c+2` (free, or fixed by the right BC's fold once the head reaches it) and its constrained
+points, whose rows touch only coefficients `c+1:c+4`. Every point is interior to its cell, so
+the new basis function is nonzero there: each cell adds one unknown and at least one
+independent constraint, and the null-space dimension `d` never exceeds the left BC's
+`3 - rankL ≤ 3`. When the constraints of whole cells remove every degree of freedom (`d = 0`,
+e.g. two full cells at `mubar ≥ 3`) the earlier coefficients are EXACTLY zero, which becomes
+the zero block `c[1:z]`.
+"""
+function _point_constrained_factor(sp::SplineParameters, mishPoints::Vector{Float64},
+                                   A::SparseMatrixCSC{Float64,Int}, Lrev::BandedCholesky3)
+    γ = GammaBC(sp)
+    n, rL, rR = γ.Minterior, γ.rankL, γ.rankR
+    Mdim = sp.num_cells + 3
+    L = sp.zero_mish_left
+    cL = cld(L, sp.mubar)                        # cells holding constrained points
+    jmax = min(cL + 3, Mdim)                     # last coefficient the head touches
+    if _has_ahat(SplineParameters(BCR = sp.BCR)) && jmax >= Mdim - 2
+        throw(ArgumentError(
+            "zero_mish_left = $L reaches the last three cells, whose coefficients carry the " *
+            "inhomogeneous right BC $(sp.BCR); cap the constrained points (for a Fourier " *
+            "cylinder, a smaller max_wavenumber) or use a homogeneous BCR"))
+    end
+    # Initial basis on coefficients 1:3 from the left BC (a = Γᵀc on the first rows).
+    B = if γ.leftKind == _GBC_R0
+        Matrix{Float64}(I, 3, 3)
+    elseif γ.leftKind == _GBC_α1
+        [γ.αL γ.βL; 1.0 0.0; 0.0 1.0]
+    elseif γ.leftKind == _GBC_α2
+        reshape([γ.αL, γ.βL, 1.0], 3, 1)
+    else                                         # R3: the three border coefficients are zero
+        zeros(Float64, 3, 0)
+    end
+    if size(B, 2) > 0
+        B = Matrix(qr(B).Q)[:, 1:size(B, 2)]
+    end
+    for c in 0:(cL - 1)
+        j = c + 4                                # coefficient (node c + 2) entering in cell c
+        q = size(B, 2)
+        if j <= Mdim - rR
+            Bn = zeros(Float64, j, q + 1)
+            Bn[1:(j - 1), 1:q] .= B
+            Bn[j, q + 1] = 1.0
+        else                                     # fixed by the right BC's fold
+            Bn = zeros(Float64, j, q)
+            Bn[1:(j - 1), :] .= B
+            if γ.rightKind == _GBC_α1            # a_M = αR a_{M-1} + βR a_{M-2}
+                Bn[j, :] .= γ.αR .* B[j - 1, :] .+ γ.βR .* B[j - 2, :]
+            elseif γ.rightKind == _GBC_α2        # a_{M-1} = βR a_{M-2}, a_M = αR a_{M-2}
+                Bn[j, :] .= (j == Mdim - 1 ? γ.βR : γ.αR) .* B[Mdim - 2, :]
+            end                                  # R0 never folds; R3: zero rows
+        end
+        # constrained points of this cell
+        g1 = c * sp.mubar + 1
+        g2 = min(L, (c + 1) * sp.mubar)
+        E = zeros(Float64, g2 - g1 + 1, 4)
+        for (r, g) in enumerate(g1:g2), t in 1:4
+            E[r, t] = basis(sp, c + t - 2, mishPoints[g], 0)
+        end
+        N = _nullspace_basis(E * Bn[(c + 1):(c + 4), :])
+        B = Bn * N
+    end
+    d = size(B, 2)
+    d <= 3 || error("_point_constrained_factor: null-space dimension $d > 3 (unexpected)")
+    # interior (c-) rows of the head: c_i = a_{i + rankL}
+    h0 = min(jmax, Mdim - rR) - rL
+    Zc = B[(rL + 1):(h0 + rL), :]
+    z = 0
+    while z < h0 && all(iszero, view(Zc, z + 1, :))
+        z += 1
+    end
+    z = d == 0 ? h0 : z
+    nw = h0 - z
+    Zw = d == 0 ? zeros(Float64, nw, 0) : Matrix(qr(Zc[(z + 1):h0, :]).Q)[:, 1:d]
+    m = n - h0
+    mq = min(3, m)
+    if d == 0
+        return PointConstrainedFactor(n, z, h0, 0, Zw, Lrev, zeros(Float64, 0, mq),
+                                      zeros(Float64, 0, 0))
+    end
+    W = (z + 1):h0
+    S = Symmetric(Zw' * (Matrix(A[W, W]) * Zw))
+    L21 = zeros(Float64, d, mq)
+    if mq > 0
+        # coupling rows h0+1 … h0+mq; in the reversed tail they are rev m … m-mq+1
+        C = Matrix(A[(h0 + 1):(h0 + mq), W]) * Zw          # mq × d, original order
+        Crev = C[mq:-1:1, :]                                # rev m-mq+1 … m
+        Lb = zeros(Float64, mq, mq)                         # trailing block of Lt
+        for a in 1:mq, b in 1:a
+            ia = m - mq + a; ib = m - mq + b
+            Lb[a, b] = Lrev.L[1 + ia - ib, ib]
+        end
+        X = LowerTriangular(Lb) \ Crev                      # mq × d
+        L21 .= X'
+    end
+    Sc = Matrix(S) .- L21 * L21'
+    L22 = Matrix(cholesky(Symmetric((Sc + Sc') ./ 2)).L)
+    return PointConstrainedFactor(n, z, h0, d, Zw, Lrev, L21, L22)
+end
+
+# A constrained spline that SHARES its working buffers (uMish, b, a, ahat and the solve
+# scratch) with `owner`, the unconstrained spline of the same parameters. The radial fits of
+# a Fourier cylinder are done one wavenumber at a time on one spline per (part, variable), so
+# the per-wavenumber constrained splines can reuse that spline's buffers and cost only their
+# factor. Never use two buffer-sharing splines concurrently.
+function _Spline1D_sharing_buffers(sp::SplineParameters, owner::Spline1D)
+    _without_zero_mish(sp) == _without_zero_mish(owner.params) || throw(ArgumentError(
+        "_Spline1D_sharing_buffers: parameters differ beyond zero_mish_left"))
+    t = _get_spline_template(sp)
+    return Spline1D(t.params, t.quadpoints, t.quadweights, t.gammaBC,
+                    t.pq, t.pqFactor, t.p1, t.p1Factor, t.mishPoints,
+                    owner.uMish, owner.b, owner.a, owner.ahat,
+                    owner._scratch_btilde, owner._scratch_Min, owner._scratch_Mout,
+                    owner._scratch_bx, t._sb_matrix,
+                    real[], real[], Ref(zero(real)),
+                    t._mish_weights, _has_ahat(t.params))
 end
 
 function _spline_cache_size()
@@ -1159,7 +1401,7 @@ function _build_sb_matrix(sp::SplineParameters, qpts::Vector{real}, qwts::Vector
                 i  = mu + (sp.mubar * mc)
                 x  = sp.xmin + mc * sp.DX + qpts[mu] * sp.DX
                 bm = basis(sp, m, x, 0)
-                v  = sp.DX * qwts[mu] * bm
+                v  = _wq(sp, qwts[mu], x) * bm
                 if v != 0.0
                     push!(rows, mi)
                     push!(cols, i)
@@ -1231,7 +1473,7 @@ function SBtransform(sp::SplineParameters, uMish::Vector{real})
                 i = mu + (sp.mubar * mc)
                 x = sp.xmin + mc * sp.DX + qpts[mu] * sp.DX
                 bm = basis(sp, m, x, 0)
-                b[mi] += sp.DX * qwts[mu] * bm * uMish[i]
+                b[mi] += _wq(sp, qwts[mu], x) * bm * uMish[i]
             end
         end
     end
@@ -1614,7 +1856,8 @@ end
 """
     basis_integrals(spline) -> Vector{Float64}
 
-Exact integrals `wᵢ = ∫Bᵢ dx` of every basis function over the spline's domain.
+Exact integrals `wᵢ = ∫Bᵢ dx` of every basis function over the spline's domain (`∫Bᵢ x dx`
+under `weight = :radial`, the cylindrical mass weights, so the limiter conserves `∫f r dr`).
 
 Read straight off the SB projection matrix: `_sb_matrix[i, j] = DX·qw·Bᵢ(xⱼ)`, so the row sum
 is the Gauss quadrature of `Bᵢ` on the mish — exact, because Gauss with `mubar ≥ 2` integrates
@@ -1654,6 +1897,8 @@ function set_lower_bound!(spline::Spline1D, L::AbstractVector)
     bDim = spline.params.bDim
     length(L) == bDim ||
         throw(DimensionMismatch("lower bound has length $(length(L)), expected bDim = $bDim"))
+    spline.params.zero_mish_left == 0 ||
+        error("positivity bound is not supported on a point-constrained spline (zero_mish_left > 0)")
     _bound_safe(spline.gammaBC) ||
         error("positivity bound is not supported for BCL = $(spline.params.BCL), " *
               "BCR = $(spline.params.BCR): the boundary condition forms slaved coefficients " *

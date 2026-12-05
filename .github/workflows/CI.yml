@@ -69,6 +69,8 @@ jobs:
           - positivity
           - reference_state
           - thermodynamics
+          - radial_weight
+          - axis
     steps:
       - uses: actions/checkout@v4
 
