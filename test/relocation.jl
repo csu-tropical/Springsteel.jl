@@ -383,6 +383,146 @@
         @test_throws ArgumentError relocate_grid!(mg, (1.0, 0.0); snap=:outer_nodes)
     end
 
+    # ── Sine (odd-in-λ) terms of the fast relocation paths ────────────────
+    #
+    # The rings are FFTW half-complex: the sine slot of wavenumber k holds MINUS the sine
+    # amplitude (ring transform of sin λ gives -1/2 there), so the synthesis is
+    # a_0 + 2 Σ_k (a^c_k cos kλ − a^s_k sin kλ), as in evaluate_unstructured,
+    # evaluate_grid_points and regularGridTransform. The RL and RLZ fast paths added the
+    # sine term, so they evaluated the source at (x, −y): invisible for the axisymmetric
+    # and x-shift-only tests above. These fields are odd in y, and are checked against the
+    # analytic Cartesian field at the shifted points, in the value and derivative slots.
+    @testset "Relocation sine terms (fields odd in y)" begin
+        # P: a Cartesian polynomial (zero shift: no point leaves the domain). H: the same
+        # polynomial under a Gaussian that is 2e-6 at r = 9, so the out-of-bounds fill of a
+        # shifted grid (the k = 0 mean) matches the field and the whole grid can be checked.
+        P(x, y)  = 1.0 + 0.3x - 0.2y + 0.02x * y
+        Px(x, y) = 0.3 + 0.02y
+        Py(x, y) = -0.2 + 0.02x
+        σ2 = 6.25
+        W(x, y)  = exp(-(x^2 + y^2) / σ2)
+        H(x, y)  = P(x, y) * W(x, y)
+        Hx(x, y) = (Px(x, y) - 2x / σ2 * P(x, y)) * W(x, y)
+        Hy(x, y) = (Py(x, y) - 2y / σ2 * P(x, y)) * W(x, y)
+        R = 10.0
+        function make_cart(geo, f; nc = 10)
+            kz = geo == "RL" ? (;) :
+                (; kMin = 0.0, kMax = 1.0, kDim = 6,
+                   BCB = Dict("default" => Chebyshev.R0), BCT = Dict("default" => Chebyshev.R0))
+            g = createGrid(SpringsteelGridParameters(; geometry = geo, iMin = 0.0, iMax = R,
+                num_cells = nc, vars = Dict("a" => 1),
+                BCL = Dict("default" => CubicBSpline.R0), BCR = Dict("default" => CubicBSpline.R0),
+                kz...))
+            pts = getGridpoints(g)
+            for i in 1:size(pts, 1)
+                g.physical[i, 1, 1] = f(pts[i, 1] * cos(pts[i, 2]), pts[i, 1] * sin(pts[i, 2]))
+            end
+            spectralTransform!(g)
+            gridTransform!(g)
+            return g
+        end
+        # Exact value, ∂r, ∂λ at the target points of the field read at the shifted point
+        function shifted_exact(g, sh, f, fx, fy)
+            pts = getGridpoints(g)
+            n = size(pts, 1)
+            v = zeros(n); vr = zeros(n); vl = zeros(n)
+            for i in 1:n
+                r, l = pts[i, 1], pts[i, 2]
+                x = r * cos(l) + sh[1];  y = r * sin(l) + sh[2]
+                v[i]  = f(x, y)
+                vr[i] = fx(x, y) * cos(l) + fy(x, y) * sin(l)
+                vl[i] = -fx(x, y) * r * sin(l) + fy(x, y) * r * cos(l)
+            end
+            return v, vr, vl
+        end
+
+        for geo in ("RL", "RLZ")
+            @testset "$geo zero shift reproduces the field" begin
+                g = make_cart(geo, P)
+                # a zero shift reads the grid's own values back (evaluation at the mish
+                # points is exact to rounding) and refits them, so it must equal one more
+                # transform round trip of the grid; the refit itself moves the values 9e-6
+                g2 = relocate_grid(g, (0.0, 0.0))
+                refit = deepcopy(g)
+                spectralTransform!(refit)
+                gridTransform!(refit)
+                @test maximum(abs.(g2.physical .- refit.physical)) < 1e-10
+                v, _, _ = shifted_exact(g, (0.0, 0.0), P, Px, Py)
+                @test maximum(abs.(g2.physical[:, 1, 1] .- v)) < 1e-3
+            end
+
+            for sh in ((0.7, -0.4), (-0.5, 0.9))
+                @testset "$geo shift $sh against the analytic field" begin
+                    g = make_cart(geo, H; nc = 20)
+                    g2 = relocate_grid(g, sh; boundary = :azimuthal_mean)
+                    v, vr, vl = shifted_exact(g2, sh, H, Hx, Hy)
+                    # spline accuracy of this field on 20 cells: a direct fit of the exact
+                    # shifted values errs by 9e-4, 2e-2, 9e-4 in value, ∂r, ∂λ (the sine
+                    # sign error was O(1) in each)
+                    @test maximum(abs.(g2.physical[:, 1, 1] .- v))  < 3e-3
+                    @test maximum(abs.(g2.physical[:, 1, 2] .- vr)) < 6e-2
+                    @test maximum(abs.(g2.physical[:, 1, 4] .- vl)) < 3e-3
+
+                    # the in-place form is the same path
+                    g3 = make_cart(geo, H; nc = 20)
+                    relocate_grid!(g3, sh; boundary = :azimuthal_mean)
+                    @test g3.physical[:, 1, 1] ≈ g2.physical[:, 1, 1] atol = 1e-12
+
+                    # the fast path agrees with the evaluate_unstructured path (_relocate_core!)
+                    slow = createGrid(g.params)
+                    Springsteel._relocate_core!(slow, g, sh; boundary = :azimuthal_mean,
+                                                out_of_bounds = :nan)
+                    # (they differ only in the out-of-bounds fill radius: measured 1e-6)
+                    @test maximum(abs.(g2.physical[:, 1, 1] .- slow.physical[:, 1, 1])) < 1e-5
+
+                    # and with a fit of the exact shifted values, in every horizontal slot
+                    # (value, ∂r, ∂²r, ∂λ, ∂²λ; measured up to 3.3e-4, 1.3e-3, 7.1e-3, 9.2e-4, 4.8e-3)
+                    tol_ideal = (3e-3, 5e-3, 3e-2, 3e-3, 2e-2)
+                    ideal = createGrid(g.params)
+                    ideal.physical[:, 1, 1] .= v
+                    spectralTransform!(ideal)
+                    gridTransform!(ideal)
+                    for d in 1:5
+                        @test maximum(abs.(g2.physical[:, 1, d] .- ideal.physical[:, 1, d])) < tol_ideal[d]
+                    end
+                end
+            end
+        end
+
+        @testset "RL chain: patches with patchOffsetL > 0, zero shift" begin
+            config = Dict{Symbol, Any}(
+                :topology   => :chain,
+                :geometry   => "RL",
+                :boundaries => [0.0, 5.0, 10.0],
+                :cells      => 5,
+                :vars       => Dict("u" => 1),
+                :BCL        => Dict("u" => NaturalBC()),
+                :BCR        => Dict("u" => NaturalBC()),
+            )
+            mg = createMultiGrid(config)
+            @test mg.mpg.patches[end].params.patchOffsetL > 0
+            for patch in mg.mpg.patches
+                pts = getGridpoints(patch)
+                for i in 1:size(pts, 1)
+                    patch.physical[i, 1, 1] = P(pts[i, 1] * cos(pts[i, 2]), pts[i, 1] * sin(pts[i, 2]))
+                end
+                spectralTransform!(patch)
+                gridTransform!(patch)
+            end
+            # reference: one more transform round trip of each patch (uncoupled here, so
+            # the outer patch's refit alone moves its values by 0.15)
+            refits = [deepcopy(patch) for patch in mg.mpg.patches]
+            for q in refits
+                spectralTransform!(q)
+                gridTransform!(q)
+            end
+            relocate_grid!(mg, (0.0, 0.0))
+            for (p, patch) in enumerate(mg.mpg.patches)
+                @test maximum(abs.(patch.physical .- refits[p].physical)) < 1e-10
+            end
+        end
+    end
+
     @testset "relocate_grid (non-mutating) error on multigrid" begin
         config = Dict{Symbol, Any}(
             :topology   => :chain,
