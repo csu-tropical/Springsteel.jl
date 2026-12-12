@@ -1,8 +1,8 @@
 # ────────────────────────────────────────────────────────────────────────────
-# Grid relocation for cylindrical (RL, RLZ) grids
+# Grid relocation for cylindrical (RL, RLZ, RLR) grids
 # ────────────────────────────────────────────────────────────────────────────
 #
-# Reprojects spectral data to a new coordinate center. For RL/RLZ grids,
+# Reprojects spectral data to a new coordinate center. For RL/RLZ/RLR grids,
 # this means shifting the axis of the polar/cylindrical coordinate system
 # and re-evaluating all fields on the new grid.
 #
@@ -10,6 +10,7 @@
 
 const _RL_Grid  = SpringsteelGrid{CylindricalGeometry, <:SplineBasisArray, <:FourierBasisArray, <:NoBasisArray}
 const _RLZ_Grid_Reloc = SpringsteelGrid{CylindricalGeometry, <:SplineBasisArray, <:FourierBasisArray, <:ChebyshevBasisArray}
+const _RLR_Grid_Reloc = SpringsteelGrid{CylindricalGeometry, <:SplineBasisArray, <:FourierBasisArray, <:SplineBasisArray}
 
 const _GRID_CENTER_REGISTRY = Dict{UInt64, Tuple{Float64, Float64}}()
 
@@ -22,7 +23,7 @@ coordinates, relative to its construction origin.
 Defaults to `(0.0, 0.0)` for grids that have never been relocated.
 Updated automatically by `relocate_grid!`.
 """
-function grid_center(grid::Union{_RL_Grid, _RLZ_Grid_Reloc})
+function grid_center(grid::Union{_RL_Grid, _RLZ_Grid_Reloc, _RLR_Grid_Reloc})
     return get(_GRID_CENTER_REGISTRY, objectid(grid), (0.0, 0.0))
 end
 
@@ -34,9 +35,14 @@ Return the cumulative center shift of the multigrid's first patch.
 function grid_center end
 
 """
-    relocate_grid(grid, new_center; boundary=:azimuthal_mean, out_of_bounds=:nan)
+    relocate_grid(grid, new_center; boundary=:azimuthal_mean, out_of_bounds=:nan, taper_width=0)
 
 Return a new grid with spectral/physical data reprojected to `new_center`.
+
+Implemented for the cylindrical grids `RL`, `RLZ` and `RLR`. The shift is
+horizontal: on `RLZ` and `RLR` every vertical level is read at the same shifted
+column, so the vertical structure (and the vertical BCs and filter, applied by
+the grid's own transform) carries through unchanged.
 
 `new_center` is `(Δx, Δy)` — the displacement of the new center relative to
 the current center in Cartesian coordinates. The new grid's coordinate system
@@ -69,7 +75,7 @@ function relocate_grid(grid::_RL_Grid,
     return new_grid
 end
 
-function relocate_grid(grid::_RLZ_Grid_Reloc,
+function relocate_grid(grid::Union{_RLZ_Grid_Reloc, _RLR_Grid_Reloc},
                        new_center::NTuple{2, Float64};
                        boundary::Symbol = :azimuthal_mean,
                        out_of_bounds = :nan,
@@ -79,15 +85,17 @@ function relocate_grid(grid::_RLZ_Grid_Reloc,
         _relocate_core!(new_grid, grid, new_center; boundary=boundary,
                         out_of_bounds=out_of_bounds, taper_width=taper_width)
     else
-        _relocate_rlz_fast!(new_grid, grid, new_center; boundary=boundary, taper_width=taper_width)
+        _relocate_fast!(new_grid, grid, new_center; boundary=boundary, taper_width=taper_width)
     end
     return new_grid
 end
 
 """
-    relocate_grid!(grid, new_center; boundary=:azimuthal_mean, out_of_bounds=:nan)
+    relocate_grid!(grid, new_center; boundary=:azimuthal_mean, out_of_bounds=:nan, taper_width=0)
 
 Relocate `grid` in place by reprojecting its spectral/physical data to `new_center`.
+Implemented for `RL`, `RLZ` and `RLR` grids and for multigrids of them (see
+[`relocate_grid`](@ref) for the arguments).
 
 The grid's `.spectral` and `.physical` arrays are overwritten. The source data
 is snapshot before evaluation, so in-place operation is safe.
@@ -111,7 +119,7 @@ function relocate_grid!(grid::_RL_Grid,
     return grid
 end
 
-function relocate_grid!(grid::_RLZ_Grid_Reloc,
+function relocate_grid!(grid::Union{_RLZ_Grid_Reloc, _RLR_Grid_Reloc},
                         new_center::NTuple{2, Float64};
                         boundary::Symbol = :azimuthal_mean,
                         out_of_bounds = :nan,
@@ -120,7 +128,7 @@ function relocate_grid!(grid::_RLZ_Grid_Reloc,
         _relocate_core!(grid, grid, new_center; boundary=boundary,
                         out_of_bounds=out_of_bounds, taper_width=taper_width)
     else
-        _relocate_rlz_fast!(grid, grid, new_center; boundary=boundary, taper_width=taper_width)
+        _relocate_fast!(grid, grid, new_center; boundary=boundary, taper_width=taper_width)
     end
     _update_grid_center!(grid, new_center)
     return grid
@@ -132,11 +140,11 @@ function _update_grid_center!(grid::SpringsteelGrid, shift::NTuple{2, Float64})
 end
 
 function relocate_grid(grid::SpringsteelGrid, new_center::NTuple{2, Float64}; kwargs...)
-    throw(ArgumentError("relocate_grid is only implemented for RL and RLZ grids, got $(typeof(grid))"))
+    throw(ArgumentError("relocate_grid is only implemented for RL, RLZ and RLR grids, got $(typeof(grid))"))
 end
 
 function relocate_grid!(grid::SpringsteelGrid, new_center::NTuple{2, Float64}; kwargs...)
-    throw(ArgumentError("relocate_grid! is only implemented for RL and RLZ grids, got $(typeof(grid))"))
+    throw(ArgumentError("relocate_grid! is only implemented for RL, RLZ and RLR grids, got $(typeof(grid))"))
 end
 
 # ── Fast per-radius relocation for RL grids ────────────────────────────────
@@ -443,6 +451,181 @@ function _relocate_rlz_fast!(target::_RLZ_Grid_Reloc, source::_RLZ_Grid_Reloc,
     return target
 end
 
+# ── Fast per-radius relocation for RLR grids ──────────────────────────────
+#
+# The RLZ path with a cubic B-spline vertical: at each target point the Fourier
+# sum of the source's radial splines gives the vertical B-coefficients of the
+# source column (the spectral layout is z-major × wavenumber-interleaved, as on
+# RLZ), SAtransform! applies the vertical BCs and filter, and the column is read
+# at the vertical mish points from the spline's tabulated weights. Ring point
+# counts and azimuths are read from the target's ring objects.
+#
+# Cost: radial splines O(N_h · b_kDim · (1 + 2K)) evaluations, batched per ring;
+# per horizontal point a Fourier sum O(b_kDim · K), one banded vertical solve
+# O(b_kDim) and one mish evaluation O(kDim) (two of each inside a taper).
+# N_h horizontal points, K = iDim + patchOffsetL wavenumber slots. Scratch is
+# allocated once per call; there is no per-point allocation.
+
+_relocate_fast!(target::_RLZ_Grid_Reloc, source::_RLZ_Grid_Reloc, new_center; kw...) =
+    _relocate_rlz_fast!(target, source, new_center; kw...)
+_relocate_fast!(target::_RLR_Grid_Reloc, source::_RLR_Grid_Reloc, new_center; kw...) =
+    _relocate_rlr_fast!(target, source, new_center; kw...)
+
+function _relocate_rlr_fast!(target::_RLR_Grid_Reloc, source::_RLR_Grid_Reloc,
+                              new_center::NTuple{2, Float64};
+                              boundary::Symbol, taper_width::Int)
+    if boundary ∉ (:nan, :nearest, :azimuthal_mean)
+        throw(ArgumentError("Unknown boundary strategy: $boundary. " *
+            "Fast path supports :nan, :nearest, :azimuthal_mean."))
+    end
+    Δx, Δy = new_center
+    gp = source.params
+    iDim = gp.iDim
+    kDim_wn = iDim + gp.patchOffsetL
+    b_kDim = gp.b_kDim
+    kDim_z = gp.kDim
+
+    spectral_copy = copy(source.spectral)
+    eval_grid = _make_eval_grid(source, spectral_copy)
+
+    n_kslots = 1 + 2 * kDim_wn
+    dr = (gp.iMax - gp.iMin) / gp.num_cells
+    taper_r_start = taper_width > 0 ? gp.iMax - taper_width * dr : gp.iMax
+
+    max_lpoints = maximum(target.jbasis.data[r, 1].params.yDim for r in 1:iDim)
+    r_src = Vector{Float64}(undef, max_lpoints)
+    λ_src = Vector{Float64}(undef, max_lpoints)
+    oob   = falses(max_lpoints)
+    ak    = zeros(Float64, max_lpoints, b_kDim, n_kslots)
+    azm   = zeros(Float64, kDim_z)
+    cs    = zeros(Float64, kDim_wn)
+    sn    = zeros(Float64, kDim_wn)
+
+    r_mish = target.ibasis.data[1, 1].mishPoints
+    rings = [target.jbasis.data[r, 1] for r in 1:iDim]
+    for vname in sort(collect(keys(gp.vars)))
+        sv = gp.vars[vname]
+        a_cache = _get_ahat_cache_rlz(eval_grid, sv)
+        sp0 = eval_grid.ibasis.data[1, sv]
+        kspl = eval_grid.kbasis.data[sv]
+        length(kspl.uMish) == kDim_z || throw(DimensionMismatch(
+            "RLR vertical spline has $(length(kspl.uMish)) mish points, kDim = $kDim_z"))
+        # function barrier: the basis containers are abstractly typed
+        _relocate_rlr_var!(target.physical, sv, rings, r_mish, sp0.params, a_cache, kspl,
+                           Δx, Δy, gp.iMin, gp.iMax, kDim_wn, b_kDim, kDim_z, boundary,
+                           taper_width, taper_r_start, r_src, λ_src, oob, ak, azm, cs, sn)
+    end
+
+    spectralTransform!(target)
+    gridTransform!(target)
+    return target
+end
+
+function _relocate_rlr_var!(phys, sv, rings, r_mish, sp_params, a_cache, kspl,
+                            Δx, Δy, iMin, iMax, kDim_wn, b_kDim, kDim_z, boundary,
+                            taper_width, taper_r_start, r_src, λ_src, oob, ak, azm, cs, sn)
+    n_kslots = 1 + 2 * kDim_wn
+    flat = 0
+    for r in eachindex(rings)
+        ring = rings[r]
+        lpoints = ring.params.yDim
+        rm = r_mish[r]
+
+        fill!(oob, false)
+        for l in 1:lpoints
+            λ_new = ring.mishPoints[l]
+            x_old = rm * cos(λ_new) + Δx
+            y_old = rm * sin(λ_new) + Δy
+            r_old = sqrt(x_old^2 + y_old^2)
+            r_src[l] = r_old
+            λ_src[l] = atan(y_old, x_old)
+            if r_old > iMax || r_old < iMin
+                oob[l] = true
+                r_src[l] = clamp(r_old, iMin + 1e-10, iMax - 1e-10)
+            end
+        end
+
+        # Every point is evaluated at its (clamped) source radius; `:nan`
+        # discards the out-of-bounds ones below.
+        r_view = view(r_src, 1:lpoints)
+        for z_b in 1:b_kDim
+            stripe_offset = (z_b - 1) * n_kslots
+            for slot in 1:n_kslots
+                CubicBSpline.SItransform(sp_params,
+                    view(a_cache, :, stripe_offset + slot),
+                    r_view, view(ak, 1:lpoints, z_b, slot))
+            end
+        end
+
+        for l in 1:lpoints
+            base = flat + (l - 1) * kDim_z
+            if oob[l] && boundary == :nan
+                for z in 1:kDim_z
+                    phys[base + z, sv, 1] = NaN
+                end
+                continue
+            end
+
+            # FFTW halfcomplex: the sine slot holds MINUS the sine amplitude
+            # (see _relocate_rl_fast!), so the synthesis subtracts the sine term.
+            λ = λ_src[l]
+            mean_only = oob[l] && boundary == :azimuthal_mean
+            if !mean_only
+                for k in 1:kDim_wn
+                    cs[k], sn[k] = cos(k * λ), sin(k * λ)
+                end
+            end
+            for z_b in 1:b_kDim
+                val = ak[l, z_b, 1]
+                if !mean_only
+                    for k in 1:kDim_wn
+                        val += 2.0 * (ak[l, z_b, 2k] * cs[k] - ak[l, z_b, 2k + 1] * sn[k])
+                    end
+                end
+                kspl.b[z_b] = val
+            end
+            SAtransform!(kspl)
+            SItransform!(kspl)
+            for z in 1:kDim_z
+                phys[base + z, sv, 1] = kspl.uMish[z]
+            end
+
+            if taper_width > 0 && !oob[l] && r_src[l] > taper_r_start
+                w = 0.5 * (1.0 + cos(π * (r_src[l] - taper_r_start) / (iMax - taper_r_start)))
+                for z_b in 1:b_kDim
+                    kspl.b[z_b] = ak[l, z_b, 1]
+                end
+                SAtransform!(kspl)
+                SItransform!(kspl)
+                copyto!(azm, kspl.uMish)
+                for z in 1:kDim_z
+                    idx = base + z
+                    phys[idx, sv, 1] =
+                        w * phys[idx, sv, 1] + (1.0 - w) * azm[z]
+                end
+            end
+        end
+
+        flat += lpoints * kDim_z
+    end
+
+    for d in 2:size(phys, 3)
+        phys[:, sv, d] .= NaN
+    end
+    return phys
+end
+
+# Value at `z` of a vertical column whose B-coefficients are in `col.b`
+# (Chebyshev on RLZ, cubic B-spline on RLR).
+function _vertical_value!(col::Chebyshev.Chebyshev1D, z::Float64)
+    CAtransform!(col)
+    return _cheb_eval_single(col, z)
+end
+function _vertical_value!(col::CubicBSpline.Spline1D, z::Float64)
+    SAtransform!(col)
+    return CubicBSpline.SItransform(col.params, col.a, z, 0)
+end
+
 # ── Core relocation (naive fallback) ──────────────────────────────────────
 
 function _relocate_core!(target::SpringsteelGrid, source::SpringsteelGrid,
@@ -615,8 +798,7 @@ function _fill_oob_azimuthal_mean!(target, source_eval, spectral_copy, sv, gp,
                     sp0.params, sp0.a, r_eval, 0)
             end
 
-            CAtransform!(cheb_col)
-            target.physical[idx, sv, 1] = _cheb_eval_single(cheb_col, z)
+            target.physical[idx, sv, 1] = _vertical_value!(cheb_col, z)
         end
     end
 end
@@ -653,8 +835,7 @@ function _apply_taper!(target, source_eval, spectral_copy, sv, gp,
                 SAtransform!(sp0)
                 cheb_col.b[z_b] = CubicBSpline.SItransform(sp0.params, sp0.a, r_eval, 0)
             end
-            CAtransform!(cheb_col)
-            azm_val = _cheb_eval_single(cheb_col, pts[i, 3])
+            azm_val = _vertical_value!(cheb_col, pts[i, 3])
         end
 
         full_val = target.physical[i, sv, 1]

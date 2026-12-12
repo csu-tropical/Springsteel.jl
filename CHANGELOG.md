@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Relocation of RLR grids** (spline radius × Fourier azimuth × spline vertical):
+  `relocate_grid`, `relocate_grid!` and `grid_center` accept RLR grids, which used to throw
+  `ArgumentError`, with the RL/RLZ API unchanged: every boundary option (`:nan`,
+  `:nearest`, `:azimuthal_mean` and `:bc_respecting` through the per-point path),
+  `taper_width`, and multigrid `relocate_grid!` on RLR chains, including offset patches and
+  an `embedded_in` outer grid (an RRR outer grid is read in `(x, y, z)`). The fast path is
+  the RLZ one with a B-spline vertical: the Fourier sum of the source's radial splines gives
+  each shifted column's vertical B-coefficients, `SAtransform!` applies the vertical BCs and
+  `l_q` filter, and the column is read at the vertical mish points; ring point counts and
+  azimuths are read from the target's ring objects. All variables and all seven physical
+  slots are filled by the grid's own refit. Measured: a zero shift equals one transform round
+  trip in every slot to 1e-10 (also with `wavenumber_cut = :ring_zeros`, `axis_regularity`
+  and `max_wavenumber`); a separable field `f(x, y)·g(z)` relocates to the RL relocation of
+  `f` times `g` after one more vertical round trip, to 1e-12, for every boundary option,
+  with a taper, and on single and embedded chains; on a 20-cell grid shifted by
+  `(0.7, −0.4)` and `(−0.5, 0.9)`, fields odd in `y` and non-separable in `z` are within
+  3× the error of a direct fit of the exact shifted values in value, ∂r, ∂λ and ∂z, and the
+  fast path agrees with the per-point path to 1.3e-6. The per-point path's out-of-bounds
+  wavenumber-0 fill and taper now evaluate a B-spline vertical as well as a Chebyshev one
+  (bitwise unchanged on RLZ). Cost per horizontal point is one Fourier sum over the vertical
+  B-coefficients, one banded vertical solve and one mish evaluation; 1.4 s for a 354,240-point
+  grid, where RLZ takes 2.1 s at the same size.
+
 ### Fixed
 
 - **Behaviour correction: the fast relocation paths of RL and RLZ (`relocate_grid`,
