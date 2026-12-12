@@ -24,6 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accordingly. The `:bc_respecting` path, the out-of-bounds lookup of an embedded multigrid's
   outer patch, `evaluate_unstructured`, `evaluate_grid_points` and `regularGridTransform`
   already used the right sign.
+- **The RLZ fast relocation path filled out-of-bounds points with 0 under `:azimuthal_mean`
+  and `:nearest`.** It evaluated the radial splines only at in-bounds points (whenever a ring
+  had any out-of-bounds point), so the fill read zeros where the RL path reads the source at
+  the clamped source radius: the wavenumber-0 value for `:azimuthal_mean`, the full sum for
+  `:nearest`. It now evaluates every point at its clamped radius unless the strategy is
+  `:nan`, and an RLZ relocation of a field linear in `z` equals the RL relocation of its
+  horizontal part at every level, for every boundary option and with a taper, to 9e-15
+  (it was off by 1.7 under `:azimuthal_mean` and 6.6 under `:nearest` on a 10-cell grid
+  shifted by `(3, −2)`).
 
 ## [1.4.0] - 2026-12-04
 

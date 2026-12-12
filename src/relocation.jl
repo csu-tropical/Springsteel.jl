@@ -346,8 +346,11 @@ function _relocate_rlz_fast!(target::_RLZ_Grid_Reloc, source::_RLZ_Grid_Reloc,
                 end
             end
 
+            # Out-of-bounds points carry the clamped source radius, at which
+            # `:azimuthal_mean` (k = 0) and `:nearest` (all k) read the source, as
+            # in _relocate_rl_fast!. Only `:nan` can skip them.
             n_ib = count(l -> !oob[l], 1:lpoints)
-            if n_ib == lpoints
+            if n_ib == lpoints || boundary != :nan
                 r_view = view(r_src, 1:lpoints)
                 for z_b in 1:b_kDim
                     stripe_offset = (z_b - 1) * n_kslots
