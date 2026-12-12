@@ -523,6 +523,68 @@
         end
     end
 
+    # ── Out-of-bounds fill: RLZ level by level equals RL ───────────────────
+    #
+    # A field linear in z (exact in the Chebyshev column) relocated on RLZ must equal, at
+    # every level, the RL relocation of its horizontal part times the level's factor, for
+    # every boundary option. The RLZ fast path left the radial values of out-of-bounds points
+    # at zero, so `:azimuthal_mean` and `:nearest` filled 0 where RL evaluates the source at
+    # the clamped radius.
+    @testset "RLZ out-of-bounds fill matches RL level by level" begin
+        # The field does not vanish at iMax (so the fill value matters), except for
+        # `:bc_respecting`, which needs a non-free outer BC (R1T0) and a field that obeys it.
+        R = 10.0
+        Pp(x, y) = 1.0 + 0.3x - 0.2y + 0.02x * y
+        gz(z) = 1.0 + 0.5z
+        function make_pair(bcr)
+            Pq = bcr == CubicBSpline.R0 ? Pp : (x, y) -> Pp(x, y) * (R^2 - x^2 - y^2) / R^2
+            bc = (; iMin = 0.0, iMax = R, num_cells = 10, vars = Dict("a" => 1),
+                    BCL = Dict("default" => CubicBSpline.R0),
+                    BCR = Dict("default" => bcr))
+            g1 = createGrid(SpringsteelGridParameters(; geometry = "RL", bc...))
+            g3 = createGrid(SpringsteelGridParameters(; geometry = "RLZ", bc...,
+                    kMin = 0.0, kMax = 1.0, kDim = 6,
+                    BCB = Dict("default" => Chebyshev.R0), BCT = Dict("default" => Chebyshev.R0)))
+            p1 = getGridpoints(g1)
+            for i in 1:size(p1, 1)
+                g1.physical[i, 1, 1] = Pq(p1[i, 1] * cos(p1[i, 2]), p1[i, 1] * sin(p1[i, 2]))
+            end
+            p3 = getGridpoints(g3)
+            for i in 1:size(p3, 1)
+                g3.physical[i, 1, 1] = Pq(p3[i, 1] * cos(p3[i, 2]), p3[i, 1] * sin(p3[i, 2])) *
+                                       gz(p3[i, 3])
+            end
+            spectralTransform!(g1); gridTransform!(g1)
+            spectralTransform!(g3); gridTransform!(g3)
+            return g1, g3
+        end
+        sh = (3.0, -2.0)
+        for (bnd, tw) in ((:nan, 0), (:nearest, 0), (:azimuthal_mean, 0),
+                          (:nearest, 2), (:azimuthal_mean, 2), (:bc_respecting, 0))
+            @testset "$bnd, taper_width = $tw" begin
+                g1, g3 = make_pair(bnd == :bc_respecting ? CubicBSpline.R1T0 : CubicBSpline.R0)
+                r1 = relocate_grid(g1, sh; boundary = bnd, taper_width = tw)
+                r3 = relocate_grid(g3, sh; boundary = bnd, taper_width = tw)
+                nz = g3.params.kDim
+                zs = g3.kbasis.data[1].mishPoints
+                V3 = reshape(r3.physical[:, 1, 1], nz, :)
+                @test size(V3, 2) == size(r1.physical, 1)
+                if bnd == :nan
+                    # NaN enters the refit, so both grids are NaN wherever the other is
+                    @test all(isnan.(V3) .== isnan.(r1.physical[:, 1, 1]'))
+                    @test any(isnan, V3)
+                else
+                    @test !any(isnan, V3)
+                    err = maximum(abs(V3[z, h] - r1.physical[h, 1, 1] * gz(zs[z]))
+                                  for z in 1:nz, h in 1:size(V3, 2))
+                    # measured 9e-15 at most (6.6 for `:nearest`, 1.7 for `:azimuthal_mean`
+                    # before the fix)
+                    @test err < 1e-12
+                end
+            end
+        end
+    end
+
     @testset "relocate_grid (non-mutating) error on multigrid" begin
         config = Dict{Symbol, Any}(
             :topology   => :chain,
