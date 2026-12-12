@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Behaviour correction: the fast relocation paths of RL and RLZ (`relocate_grid`,
+  `relocate_grid!`, and the patches of a multigrid `relocate_grid!` that have no outer
+  environment) mirrored every odd-in-λ component of the source.** Their per-ring Fourier
+  synthesis added the half-complex sine slot, which holds minus the sine amplitude, so the
+  source was read at `(x, −y)` instead of `(x, y)`: the same sign error that 1.4.0 fixed in
+  `regularGridTransform`. Measured on a 10-cell RL grid of radius 10 holding
+  `1 + 0.3x − 0.2y + 0.02xy`: a zero-shift relocation erred by 5.1 (it now equals one transform
+  round trip of the grid to 1e-10), and a shift of `(0.7, −0.4)` by 3.4 against the shifted
+  analytic field. On a Gaussian-weighted version of that field the fast path now agrees with
+  the `evaluate_unstructured` path (the one `boundary = :bc_respecting` takes) to 1e-6, the
+  difference being their out-of-bounds fill radius. Fields even in `y` were unaffected,
+  which is why the axisymmetric and `x`-shift tests passed. Relocated asymmetric fields change
+  accordingly. The `:bc_respecting` path, the out-of-bounds lookup of an embedded multigrid's
+  outer patch, `evaluate_unstructured`, `evaluate_grid_points` and `regularGridTransform`
+  already used the right sign.
+
 ## [1.4.0] - 2026-12-04
 
 ### Added

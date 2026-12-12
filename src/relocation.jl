@@ -224,6 +224,10 @@ function _relocate_rl_fast!(target::_RL_Grid, source::_RL_Grid,
                 end
             end
 
+            # FFTW halfcomplex convention: the sine slot holds MINUS the sine
+            # amplitude, so the synthesis is a0 + Σ 2(aR cos kλ − aI sin kλ), as in
+            # _eval_unstructured_rl and evaluate_grid_points. The former `+ sin`
+            # evaluated the source at (x, −y).
             for l in 1:lpoints
                 idx = flat + l
                 if oob[l]
@@ -241,7 +245,7 @@ function _relocate_rl_fast!(target::_RL_Grid, source::_RL_Grid,
                         f = ak[l, 1]
                         λ = λ_src[l]
                         for k in 1:kDim
-                            f += 2.0 * (ak[l, 2k] * cos(k * λ) + ak[l, 2k + 1] * sin(k * λ))
+                            f += 2.0 * (ak[l, 2k] * cos(k * λ) - ak[l, 2k + 1] * sin(k * λ))
                         end
                         target.physical[idx, sv, 1] = f
                     end
@@ -249,7 +253,7 @@ function _relocate_rl_fast!(target::_RL_Grid, source::_RL_Grid,
                     f = ak[l, 1]
                     λ = λ_src[l]
                     for k in 1:kDim
-                        f += 2.0 * (ak[l, 2k] * cos(k * λ) + ak[l, 2k + 1] * sin(k * λ))
+                        f += 2.0 * (ak[l, 2k] * cos(k * λ) - ak[l, 2k + 1] * sin(k * λ))
                     end
                     target.physical[idx, sv, 1] = f
 
@@ -383,13 +387,15 @@ function _relocate_rlz_fast!(target::_RLZ_Grid_Reloc, source::_RLZ_Grid_Reloc,
                 end
 
                 λ = λ_src[l]
+                # FFTW halfcomplex: the sine slot holds MINUS the sine amplitude
+                # (see _relocate_rl_fast!), so the synthesis subtracts the sine term.
                 for z_b in 1:b_kDim
                     if oob[l] && boundary == :azimuthal_mean
                         fourier_vals[l, z_b] = ak[l, z_b, 1]
                     else
                         val = ak[l, z_b, 1]
                         for k in 1:kDim_wn
-                            val += 2.0 * (ak[l, z_b, 2k] * cos(k * λ) +
+                            val += 2.0 * (ak[l, z_b, 2k] * cos(k * λ) -
                                           ak[l, z_b, 2k + 1] * sin(k * λ))
                         end
                         fourier_vals[l, z_b] = val
