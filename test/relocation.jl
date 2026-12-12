@@ -598,4 +598,243 @@
         mg = createMultiGrid(config)
         @test_throws ArgumentError relocate_grid(mg, (1.0, 0.0))
     end
+
+    # ── RLR relocation (spline radius × Fourier azimuth × spline vertical) ─
+    #
+    # A purely horizontal shift: the source is read at the shifted column, its vertical
+    # B-spline coefficients pass through the vertical SA/SI evaluation unchanged in shape,
+    # and the result is refit by the grid's own transform.
+    @testset "RLR relocation" begin
+        R = 10.0
+        σ2 = 6.25
+        P(x, y)  = 1.0 + 0.3x - 0.2y + 0.02x * y
+        Px(x, y) = 0.3 + 0.02y
+        Py(x, y) = -0.2 + 0.02x
+        W(x, y)  = exp(-(x^2 + y^2) / σ2)
+        # Non-separable in z and odd in y; (value, ∂x, ∂y, ∂z)
+        function Ha(x, y, z)
+            w = W(x, y); q = P(x, y) * (1 + 0.5z) + 0.4y * z^2
+            return (w * q,
+                    w * (Px(x, y) * (1 + 0.5z)) - 2x / σ2 * w * q,
+                    w * (Py(x, y) * (1 + 0.5z) + 0.4z^2) - 2y / σ2 * w * q,
+                    w * (0.5P(x, y) + 0.8y * z))
+        end
+        # Second variable, zero at z = 0 (R1T0 bottom BC) with a stronger vertical filter
+        function Hb(x, y, z)
+            v, vx, vy, vz = Ha(x, y, z)
+            return (z * v, z * vx, z * vy, v + z * vz)
+        end
+        rlr_kw(; nc = 10, bcr = CubicBSpline.R0, extra...) = (; geometry = "RLR",
+            iMin = 0.0, iMax = R, num_cells = nc, kMin = 0.0, kMax = 1.0, num_cells_k = 4,
+            vars = Dict("a" => 1, "b" => 2), l_q = Dict("default" => 2.0, "b_k" => 3.0),
+            BCL = Dict("default" => CubicBSpline.R0), BCR = Dict("default" => bcr),
+            BCB = Dict("default" => CubicBSpline.R0, "b" => CubicBSpline.R1T0),
+            BCT = Dict("default" => CubicBSpline.R0), extra...)
+        function fill!_(g, fs, sh = (0.0, 0.0))
+            pts = getGridpoints(g)
+            for (v, f) in enumerate(fs), i in 1:size(pts, 1)
+                r, l, z = pts[i, 1], pts[i, 2], pts[i, 3]
+                g.physical[i, v, 1] = f(r * cos(l) + sh[1], r * sin(l) + sh[2], z)[1]
+            end
+            spectralTransform!(g)
+            gridTransform!(g)
+            return g
+        end
+        function roundtrip(g)
+            q = deepcopy(g)
+            spectralTransform!(q)
+            gridTransform!(q)
+            return q
+        end
+
+        @testset "zero shift equals a transform round trip (all slots, both variables)" begin
+            for extra in ((;), (; wavenumber_cut = Dict("default" => :ring_zeros)),
+                          (; axis_regularity = Dict("a" => :scalar, "b" => :scalar)),
+                          (; max_wavenumber = Dict("default" => 3)))
+                g = fill!_(createGrid(SpringsteelGridParameters(; rlr_kw(; extra...)...)), (Ha, Hb))
+                ref = roundtrip(g)
+                g2 = relocate_grid(g, (0.0, 0.0))
+                @test size(g2.physical, 3) == 7
+                @test maximum(abs.(g2.physical .- ref.physical)) < 1e-10
+                relocate_grid!(g, (0.0, 0.0))
+                @test maximum(abs.(g.physical .- ref.physical)) < 1e-10
+            end
+        end
+
+        # measured maxima of |relocated − direct fit| per slot: a 4.4e-4, 1.5e-3, 8.1e-3,
+        # 1.8e-3, 1.0e-2, 5.1e-4, 6.3e-4; b 1.9e-3, 2.6e-3, 8.0e-3, 2.9e-3, 9.0e-3, 2.4e-2, 0.10
+        TOL_ID = ((1.1e-3, 3.8e-3, 2.0e-2, 4.5e-3, 2.5e-2, 1.3e-3, 1.6e-3),
+                  (4.7e-3, 6.5e-3, 2.0e-2, 7.4e-3, 2.3e-2, 6.0e-2, 0.26))
+        for sh in ((0.7, -0.4), (-0.5, 0.9))
+            @testset "shift $sh: analytic, direct fit, slow path, in place" begin
+                g = fill!_(createGrid(SpringsteelGridParameters(; rlr_kw(; nc = 20)...)), (Ha, Hb))
+                g2 = relocate_grid(g, sh; boundary = :azimuthal_mean)
+                ideal = fill!_(createGrid(g.params), (Ha, Hb), sh)
+                pts = getGridpoints(g2)
+                for (v, f) in enumerate((Ha, Hb))
+                    ex = zeros(size(pts, 1), 4)       # value, ∂r, ∂λ, ∂z
+                    for i in 1:size(pts, 1)
+                        r, l, z = pts[i, 1], pts[i, 2], pts[i, 3]
+                        h, hx, hy, hz = f(r * cos(l) + sh[1], r * sin(l) + sh[2], z)
+                        ex[i, :] .= (h, hx * cos(l) + hy * sin(l),
+                                     -hx * r * sin(l) + hy * r * cos(l), hz)
+                    end
+                    # Against the analytic field the relocation (a refit of the source fit)
+                    # must stay within 3x the error of a direct fit of the exact shifted
+                    # values (measured ratio 0.7-2.3; "b" has the stronger vertical filter,
+                    # which the relocation applies twice: ∂z 0.079 against 0.055)
+                    for (c, slot) in enumerate((1, 2, 4, 6))
+                        e_rel = maximum(abs.(g2.physical[:, v, slot] .- ex[:, c]))
+                        e_fit = maximum(abs.(ideal.physical[:, v, slot] .- ex[:, c]))
+                        @test e_rel < 3 * e_fit
+                    end
+                    # and against that direct fit in every slot (value, ∂r, ∂²r, ∂λ, ∂²λ, ∂z,
+                    # ∂²z), at 2.5x the largest difference measured over both shifts
+                    for d in 1:7
+                        @test maximum(abs.(g2.physical[:, v, d] .- ideal.physical[:, v, d])) < TOL_ID[v][d]
+                    end
+                end
+                slow = createGrid(g.params)
+                Springsteel._relocate_core!(slow, g, sh; boundary = :azimuthal_mean,
+                                            out_of_bounds = :nan)
+                # fast and slow paths differ only in the out-of-bounds fill radius (1.3e-6)
+                @test maximum(abs.(g2.physical[:, :, 1] .- slow.physical[:, :, 1])) < 1e-5
+                g3 = deepcopy(g)
+                relocate_grid!(g3, sh; boundary = :azimuthal_mean)
+                @test g3.physical ≈ g2.physical atol = 1e-12
+                @test grid_center(g3) == sh
+            end
+        end
+
+        # Separable fields: the RLR relocation must be the RL relocation of the horizontal
+        # part times the vertical profile carried through the vertical transform, for every
+        # boundary option (fast and slow paths), to rounding.
+        ga(z) = 1.0 + 0.5z + 0.3z^2 - 0.2z^3
+        gb(z) = z * (1.0 - 0.4z)
+        Pq(x, y) = P(x, y) * (R^2 - x^2 - y^2) / R^2
+        # vertical profile after the source fit (SB → SA → SI) and one more refit
+        function vprofile(g, v, gfun)
+            k = deepcopy(g.kbasis.data[v])
+            k.uMish .= gfun.(k.mishPoints)
+            for _ in 1:2
+                SBtransform!(k); SAtransform!(k); SItransform!(k)
+            end
+            return copy(k.uMish)
+        end
+        function separable_pair(bcr; embedded = false)
+            hf = bcr == CubicBSpline.R0 ? P : Pq
+            g3 = createGrid(SpringsteelGridParameters(; rlr_kw(; bcr = bcr)...))
+            g1 = createGrid(SpringsteelGridParameters(; geometry = "RL", iMin = 0.0, iMax = R,
+                    num_cells = 10, vars = Dict("a" => 1, "b" => 2),
+                    BCL = Dict("default" => CubicBSpline.R0), BCR = Dict("default" => bcr)))
+            fill!_(g3, ((x, y, z) -> (hf(x, y) * ga(z),), (x, y, z) -> (hf(x, y) * gb(z),)))
+            p1 = getGridpoints(g1)
+            for v in 1:2, i in 1:size(p1, 1)
+                g1.physical[i, v, 1] = hf(p1[i, 1] * cos(p1[i, 2]), p1[i, 1] * sin(p1[i, 2]))
+            end
+            spectralTransform!(g1); gridTransform!(g1)
+            return g1, g3
+        end
+        function check_separable(r1, r3)
+            nz = r3.params.kDim
+            for (v, gfun) in enumerate((ga, gb))
+                prof = vprofile(r3, v, gfun)
+                V3 = reshape(r3.physical[:, v, 1], nz, :)
+                if any(isnan, r1.physical[:, v, 1])
+                    @test all(isnan.(V3) .== isnan.(r1.physical[:, v, 1]'))
+                else
+                    @test !any(isnan, V3)
+                    @test maximum(abs(V3[z, h] - r1.physical[h, v, 1] * prof[z])
+                                  for z in 1:nz, h in 1:size(V3, 2)) < 1e-12
+                end
+            end
+        end
+        for (bnd, tw) in ((:nan, 0), (:nearest, 0), (:azimuthal_mean, 0),
+                          (:nearest, 2), (:azimuthal_mean, 2), (:bc_respecting, 0))
+            @testset "separable field equals RL ⊗ vertical profile: $bnd, taper_width = $tw" begin
+                g1, g3 = separable_pair(bnd == :bc_respecting ? CubicBSpline.R1T0 : CubicBSpline.R0)
+                r1 = relocate_grid(g1, (3.0, -2.0); boundary = bnd, taper_width = tw)
+                r3 = relocate_grid(g3, (3.0, -2.0); boundary = bnd, taper_width = tw)
+                check_separable(r1, r3)
+            end
+        end
+
+        @testset "boundary options on RLR" begin
+            g = fill!_(createGrid(SpringsteelGridParameters(; rlr_kw()...)), (Ha, Hb))
+            @test any(isnan, relocate_grid(g, (8.0, 0.0); boundary = :nan).physical[:, 1, 1])
+            for bnd in (:nearest, :azimuthal_mean)
+                @test !any(isnan, relocate_grid(g, (8.0, 0.0); boundary = bnd).physical)
+            end
+            @test_throws ArgumentError relocate_grid(g, (8.0, 0.0); boundary = :bc_respecting)
+            @test_throws ArgumentError relocate_grid(g, (0.1, 0.0); boundary = :invalid)
+        end
+
+        # Chains: the inner patch takes the fast path, the offset outer patch too (or the
+        # outer-environment lookup when embedded); compared with the RL chain ⊗ profile.
+        function chain_pair(; embedded)
+            base = Dict{Symbol, Any}(:topology => :chain, :boundaries => [0.0, 5.0, 10.0],
+                :cells => 5, :vars => Dict("a" => 1, "b" => 2),
+                :BCL => Dict("a" => NaturalBC(), "b" => NaturalBC()),
+                :BCR => Dict("a" => NaturalBC(), "b" => NaturalBC()))
+            c1 = merge(base, Dict{Symbol, Any}(:geometry => "RL"))
+            c3 = merge(base, Dict{Symbol, Any}(:geometry => "RLR", :kMin => 0.0, :kMax => 1.0,
+                :num_cells_k => 4, :l_q => Dict("default" => 2.0, "b_k" => 3.0),
+                :BCB => Dict("a" => CubicBSpline.R0, "b" => CubicBSpline.R1T0),
+                :BCT => Dict("a" => CubicBSpline.R0, "b" => CubicBSpline.R0)))
+            o1 = o3 = nothing
+            if embedded
+                okw = (; iMin = -20.0, iMax = 20.0, jMin = -20.0, jMax = 20.0, num_cells = 20,
+                         vars = Dict("a" => 1, "b" => 2),
+                         BCL = Dict("default" => CubicBSpline.R0), BCR = Dict("default" => CubicBSpline.R0),
+                         BCD = Dict("default" => CubicBSpline.R0), BCU = Dict("default" => CubicBSpline.R0))
+                o1 = createGrid(SpringsteelGridParameters(; geometry = "RR", okw...))
+                o3 = createGrid(SpringsteelGridParameters(; geometry = "RRR", okw...,
+                        kMin = 0.0, kMax = 1.0, num_cells_k = 4, l_q = Dict("default" => 2.0, "b_k" => 3.0),
+                        BCB = Dict("default" => CubicBSpline.R0, "b" => CubicBSpline.R1T0),
+                        BCT = Dict("default" => CubicBSpline.R0)))
+                po = getGridpoints(o1)
+                for v in 1:2, i in 1:size(po, 1); o1.physical[i, v, 1] = P(po[i, 1], po[i, 2]); end
+                spectralTransform!(o1)
+                po3 = getGridpoints(o3)
+                for i in 1:size(po3, 1)
+                    o3.physical[i, 1, 1] = P(po3[i, 1], po3[i, 2]) * ga(po3[i, 3])
+                    o3.physical[i, 2, 1] = P(po3[i, 1], po3[i, 2]) * gb(po3[i, 3])
+                end
+                spectralTransform!(o3)
+            end
+            m1 = embedded ? createMultiGrid(c1; embedded_in = o1) : createMultiGrid(c1)
+            m3 = embedded ? createMultiGrid(c3; embedded_in = o3) : createMultiGrid(c3)
+            for p in m1.mpg.patches
+                pp = getGridpoints(p)
+                for v in 1:2, i in 1:size(pp, 1)
+                    p.physical[i, v, 1] = P(pp[i, 1] * cos(pp[i, 2]), pp[i, 1] * sin(pp[i, 2]))
+                end
+                spectralTransform!(p); gridTransform!(p)
+            end
+            for p in m3.mpg.patches
+                fill!_(p, ((x, y, z) -> (P(x, y) * ga(z),), (x, y, z) -> (P(x, y) * gb(z),)))
+            end
+            return m1, m3
+        end
+        @testset "chain with an offset patch: zero shift is a round trip" begin
+            _, m3 = chain_pair(embedded = false)
+            @test m3.mpg.patches[end].params.patchOffsetL > 0
+            refs = [roundtrip(p) for p in m3.mpg.patches]
+            relocate_grid!(m3, (0.0, 0.0))
+            for (p, patch) in enumerate(m3.mpg.patches)
+                @test maximum(abs.(patch.physical .- refs[p].physical)) < 1e-10
+            end
+        end
+        for (embedded, tw) in ((false, 0), (false, 2), (true, 0), (true, 2))
+            @testset "chain shift, embedded = $embedded, taper_width = $tw: RL chain ⊗ vertical profile" begin
+                m1, m3 = chain_pair(; embedded)
+                relocate_grid!(m1, (4.0, -2.0); boundary = :azimuthal_mean, taper_width = tw)
+                relocate_grid!(m3, (4.0, -2.0); boundary = :azimuthal_mean, taper_width = tw)
+                @test grid_center(m3) == grid_center(m1)
+                for (p1, p3) in zip(m1.mpg.patches, m3.mpg.patches)
+                    check_separable(p1, p3)
+                end
+            end
+        end
+    end
 end
