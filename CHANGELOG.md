@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Capped azimuthal rings on RL, RLZ, RLR: `SpringsteelGridParameters.max_ring_points` and
+  `capped_ring_layout`.** `max_ring_points = N_cap` (0, the default, is the present rule,
+  bitwise) gives ring `i'` `N = min(4 + 4i', N_cap)` points and `k ≤ N/4 - 1` wavenumbers, the
+  present dealiasing relation; `max_wavenumber` truncates further on every ring. Beyond the cap
+  the first-point offsets follow `capped_ring_layout`: `:cell_stagger` (default; one set of
+  azimuths per radial spline cell, half a sector between cells), `:aligned`, or `:ring_stagger`
+  (the present per-ring half-sector advance at fixed `N`). The ring point counts, offsets and
+  wavenumber limits are now read from each ring's `FourierParameters` everywhere (transforms,
+  tiles, tile sizing, the RLR k-filter, relocation, scratch sizing) instead of `4 + 4i'` and
+  `k ≤ i'`; the spectral layout is unchanged. Carried by tiles, `_update_gp`, sub-grids,
+  `save_grid`/`load_grid` and `createMultiGrid` (`:max_ring_points`, `:capped_ring_layout`).
+  New test group `capped_rings`, including a bitwise check of the default grids, transforms and
+  tiles against fingerprints recorded on the commit before the option.
+
 ## [1.4.0] - 2026-12-04
 
 ### Added

@@ -731,8 +731,8 @@ end
 # (on the post-Fourier spline uMish), matching the RLZ/SLZ pattern. Only the
 # k-direction filter runs as a physical-space pre-pass here.
 # Physical layout (mirrors RLZ/SLZ):
-#   For each radius r with ring size lpoints = 4 + 4(r + patchOffsetL) (cyl)
-#   or = jbasis.data[r, 1].params.yDim (sph), for each azimuthal index l,
+#   For each radius r with ring size lpoints = jbasis.data[r, 1].params.yDim
+#   (cylindrical ring rule, capped or not, or spherical), for each azimuthal index l,
 #   the k-strip occupies kDim contiguous rows. Outer offset advances by
 #   lpoints * kDim per radius.
 function _filter_mish_impl!(
@@ -743,8 +743,6 @@ function _filter_mish_impl!(
     iDim = grid.params.iDim
     scratch = Vector{Float64}(undef, kDim)
 
-    # Cylindrical: lpoints = 4 + 4*(r + patchOffsetL); Spherical: lpoints = ring.params.yDim.
-    is_cyl = grid isa SpringsteelGrid{CylindricalGeometry}
 
     for (var_name, v) in grid.params.vars
         filt_k = _resolve_spline_filter(sf, var_name, :k)
@@ -754,11 +752,7 @@ function _filter_mish_impl!(
 
         zi = 1
         for r in 1:iDim
-            lpoints = if is_cyl
-                4 + 4*(r + grid.params.patchOffsetL)
-            else
-                grid.jbasis.data[r, 1].params.yDim
-            end
+            lpoints = grid.jbasis.data[r, 1].params.yDim   # the ring rule, capped or not, or spherical
             for l in 1:lpoints
                 z1 = zi + (l - 1) * kDim
                 z2 = z1 + kDim - 1

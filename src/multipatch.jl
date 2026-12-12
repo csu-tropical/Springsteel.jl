@@ -1402,6 +1402,7 @@ function _create_chain(config::Dict{Symbol, Any})
             gp_kwargs[:patchOffsetL] = offsets[k]
         end
         k == 1 && _fill_axis_wavenumber_kwargs!(gp_kwargs, config)
+        _fill_ring_cap_kwargs!(gp_kwargs, config)
         _fill_shared_axis_kwargs!(gp_kwargs, config, geometry, vars)
         gp = SpringsteelGridParameters(; gp_kwargs...)
         push!(grids, createGrid(gp))
@@ -1419,6 +1420,14 @@ function _fill_axis_wavenumber_kwargs!(gp_kwargs::Dict{Symbol,Any}, config::Dict
     for key in (:wavenumber_cut, :BCL_wavenumber, :axis_regularity)
         haskey(config, key) && (gp_kwargs[key] = config[key])
     end
+    return gp_kwargs
+end
+
+# The ring cap (`max_ring_points`, `capped_ring_layout`) is a property of the whole radius: every
+# patch gets it, and each applies it to its own global ring index (patchOffsetL).
+function _fill_ring_cap_kwargs!(gp_kwargs::Dict{Symbol,Any}, config::Dict{Symbol,Any})
+    haskey(config, :max_ring_points) && (gp_kwargs[:max_ring_points] = Int(config[:max_ring_points]))
+    haskey(config, :capped_ring_layout) && (gp_kwargs[:capped_ring_layout] = Symbol(config[:capped_ring_layout]))
     return gp_kwargs
 end
 
@@ -1504,6 +1513,7 @@ function _create_embedded(config::Dict{Symbol, Any})
             gp_kwargs[:patchOffsetL] = offsets[k]
         end
         k == 1 && _fill_axis_wavenumber_kwargs!(gp_kwargs, config)
+        _fill_ring_cap_kwargs!(gp_kwargs, config)
         _fill_shared_axis_kwargs!(gp_kwargs, config, geometry, vars)
         gp = SpringsteelGridParameters(; gp_kwargs...)
         push!(grids, createGrid(gp))

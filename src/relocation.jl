@@ -161,7 +161,7 @@ function _relocate_rl_fast!(target::_RL_Grid, source::_RL_Grid,
     dr = (gp.iMax - gp.iMin) / gp.num_cells
     taper_r_start = taper_width > 0 ? gp.iMax - taper_width * dr : gp.iMax
 
-    max_lpoints = 4 + 4 * (iDim + gp.patchOffsetL)
+    max_lpoints = _cyl_max_ring_points(gp)
     r_src = Vector{Float64}(undef, max_lpoints)
     λ_src = Vector{Float64}(undef, max_lpoints)
     oob   = falses(max_lpoints)
@@ -174,8 +174,7 @@ function _relocate_rl_fast!(target::_RL_Grid, source::_RL_Grid,
 
         flat = 0
         for r in 1:iDim
-            ri = r + gp.patchOffsetL
-            lpoints = 4 + 4 * ri
+            lpoints = target.jbasis.data[r, 1].params.yDim
             r_mish = target.ibasis.data[1, 1].mishPoints[r]
 
             fill!(oob, false)
@@ -299,7 +298,7 @@ function _relocate_rlz_fast!(target::_RLZ_Grid_Reloc, source::_RLZ_Grid_Reloc,
     dr = (gp.iMax - gp.iMin) / gp.num_cells
     taper_r_start = taper_width > 0 ? gp.iMax - taper_width * dr : gp.iMax
 
-    max_lpoints = 4 + 4 * (iDim + gp.patchOffsetL)
+    max_lpoints = _cyl_max_ring_points(gp)
     r_src = Vector{Float64}(undef, max_lpoints)
     λ_src = Vector{Float64}(undef, max_lpoints)
     oob   = falses(max_lpoints)
@@ -318,8 +317,7 @@ function _relocate_rlz_fast!(target::_RLZ_Grid_Reloc, source::_RLZ_Grid_Reloc,
 
         flat = 0
         for r in 1:iDim
-            ri = r + gp.patchOffsetL
-            lpoints = 4 + 4 * ri
+            lpoints = target.jbasis.data[r, 1].params.yDim
             r_mish = target.ibasis.data[1, 1].mishPoints[r]
 
             fill!(oob, false)

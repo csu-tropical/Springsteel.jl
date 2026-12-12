@@ -98,7 +98,9 @@ function _create_tile_from_patch(patch::SpringsteelGrid,
         i_weight       = patch.params.i_weight,
         wavenumber_cut = patch.params.wavenumber_cut,
         BCL_wavenumber = patch.params.BCL_wavenumber,
-        axis_regularity = patch.params.axis_regularity)
+        axis_regularity = patch.params.axis_regularity,
+        max_ring_points = patch.params.max_ring_points,
+        capped_ring_layout = patch.params.capped_ring_layout)
     return createGrid(tile_gp)
 end
 
@@ -224,7 +226,7 @@ function calcTileSizes(patch::SpringsteelGrid{CylindricalGeometry, <:SplineBasis
         nc[1]    = patch.params.num_cells
     else
         # Compute lpoints per ring for workload balancing (identical to RL_Grid.calcTileSizes)
-        lpoints = [4 + 4*(r + patch.params.patchOffsetL) for r in 1:patch.params.iDim]
+        lpoints = [patch.jbasis.data[r, 1].params.yDim for r in 1:patch.params.iDim]
         jDim    = patch.params.jDim
         q, r_rem = divrem(jDim, num_tiles)
         tile_targets = [i <= r_rem ? q+1 : q for i = 1:num_tiles]
@@ -1635,7 +1637,7 @@ function tileTransform!(sharedSpectral::SharedArray{real},
             spline_rr[:, p + 1] .= SIxxtransform(tile.ibasis.data[3, v])
 
             for r in 1:iDim
-                if k <= r + tile.params.patchOffsetL
+                if k <= tile.jbasis.data[r, v].params.kmax
                     rk = k + 1
                     ik = tile.jbasis.data[r, v].params.bDim - k + 1
                     tile.jbasis.data[r, v].b[rk] = tile.ibasis.data[2, v].uMish[r]
@@ -1649,9 +1651,8 @@ function tileTransform!(sharedSpectral::SharedArray{real},
         for r in 1:iDim
             FAtransform!(tile.jbasis.data[r, v])
             FItransform!(tile.jbasis.data[r, v])
-            ri = r + tile.params.patchOffsetL
             l1 = l2 + 1
-            l2 = l1 + 3 + (4 * ri)
+            l2 = l1 + tile.jbasis.data[r, 1].params.yDim - 1
             physical[l1:l2, v, 1] .= tile.jbasis.data[r, v].uMish
             physical[l1:l2, v, 4] .= FIxtransform(tile.jbasis.data[r, v])
             physical[l1:l2, v, 5] .= FIxxtransform(tile.jbasis.data[r, v])
@@ -1664,7 +1665,7 @@ function tileTransform!(sharedSpectral::SharedArray{real},
         for k in 1:kDim
             p = k * 2
             for r in 1:iDim
-                if k <= r + tile.params.patchOffsetL
+                if k <= tile.jbasis.data[r, v].params.kmax
                     rk = k + 1
                     ik = tile.jbasis.data[r, v].params.bDim - k + 1
                     tile.jbasis.data[r, v].b[rk] = spline_r[r, p]
@@ -1676,9 +1677,8 @@ function tileTransform!(sharedSpectral::SharedArray{real},
         for r in 1:iDim
             FAtransform!(tile.jbasis.data[r, v])
             FItransform!(tile.jbasis.data[r, v])
-            ri = r + tile.params.patchOffsetL
             l1 = l2 + 1
-            l2 = l1 + 3 + (4 * ri)
+            l2 = l1 + tile.jbasis.data[r, 1].params.yDim - 1
             physical[l1:l2, v, 2] .= tile.jbasis.data[r, v].uMish
         end
 
@@ -1689,7 +1689,7 @@ function tileTransform!(sharedSpectral::SharedArray{real},
         for k in 1:kDim
             p = k * 2
             for r in 1:iDim
-                if k <= r + tile.params.patchOffsetL
+                if k <= tile.jbasis.data[r, v].params.kmax
                     rk = k + 1
                     ik = tile.jbasis.data[r, v].params.bDim - k + 1
                     tile.jbasis.data[r, v].b[rk] = spline_rr[r, p]
@@ -1701,9 +1701,8 @@ function tileTransform!(sharedSpectral::SharedArray{real},
         for r in 1:iDim
             FAtransform!(tile.jbasis.data[r, v])
             FItransform!(tile.jbasis.data[r, v])
-            ri = r + tile.params.patchOffsetL
             l1 = l2 + 1
-            l2 = l1 + 3 + (4 * ri)
+            l2 = l1 + tile.jbasis.data[r, 1].params.yDim - 1
             physical[l1:l2, v, 3] .= tile.jbasis.data[r, v].uMish
         end
 
@@ -2027,7 +2026,7 @@ function tileTransform!(sharedSpectral::SharedArray{real},
                     end
 
                     for r in 1:iDim
-                        if k <= r + tile.params.patchOffsetL
+                        if k <= tile.jbasis.data[r, z_b].params.kmax
                             rk = k + 1
                             ik = tile.jbasis.data[r, z_b].params.bDim - k + 1
                             tile.jbasis.data[r, z_b].b[rk] = splineBuffer[r, 2]
@@ -2044,8 +2043,7 @@ function tileTransform!(sharedSpectral::SharedArray{real},
             # ── Fourier + Chebyshev inverse stage ─────────────────────────────
             zi = 1
             for r in 1:iDim
-                ri      = r + tile.params.patchOffsetL
-                lpoints = 4 + 4*ri
+                lpoints = tile.jbasis.data[r, 1].params.yDim
                 ringBuffer = zeros(Float64, lpoints, b_kDim)
 
                 for dl in 0:2
@@ -2436,7 +2434,7 @@ function _rlr_tile_vars!(tile::_RLRGrid, physical::Array{real}, spectral::Array{
                     _rlr_radial_si!(splineBuffer, 3, isp3, dr, scratch_i)
 
                     @inbounds for r in 1:iDim
-                        if k <= r + offL
+                        if k <= tile.jbasis.data[r, z_b].params.kmax
                             br = bstore[r]
                             rk = k + 1
                             ik = size(br, 1) - k + 1     # the ring's bDim - k + 1
@@ -2449,8 +2447,7 @@ function _rlr_tile_vars!(tile::_RLRGrid, physical::Array{real}, spectral::Array{
 
             zi = 1
             for r in 1:iDim
-                ri      = r + offL
-                lpoints = 4 + 4*ri
+                lpoints = tile.jbasis.data[r, 1].params.yDim
 
                 for dl in 0:2
                     if dr > 0 && dl > 0

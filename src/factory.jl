@@ -154,10 +154,55 @@ _normalize_geometry(g::String) = get(_GEOMETRY_ALIASES, g, g)
 # Internal dimension helpers
 # ────────────────────────────────────────────────────────────────────────────
 
-# Cylindrical Fourier ring dimensions at radial index ri
+# Cylindrical Fourier ring dimensions at radial index ri: the present (uncapped) rule
 @inline function _cyl_ring_dims(ri::Int)
     lpoints = 4 + 4 * ri
     return lpoints, ri       # (lpoints, kmax_ring)
+end
+
+# Ring rule of the grid gp at GLOBAL ring index ri = r + patchOffsetL: (lpoints, kmax_ring),
+# with kmax_ring = lpoints/4 - 1 the ring's capacity (before max_wavenumber). Without a cap
+# (max_ring_points = 0, the default) this is _cyl_ring_dims(ri) exactly; with a cap N_cap the
+# rings beyond 4 + 4 ri = N_cap keep N_cap points and N_cap/4 - 1 wavenumbers.
+@inline function _cyl_ring_dims(ri::Int, gp::SpringsteelGridParameters)
+    cap = gp.max_ring_points
+    (cap <= 0 || 4 + 4 * ri <= cap) && return _cyl_ring_dims(ri)
+    return cap, cap ÷ 4 - 1
+end
+
+# Offset index n of ring ri's first point, in half ring spacings: ymin = 0.5 * (2π/N) * n.
+# Uncapped rings: n = ri - 1 (the present rule). Capped rings (N = N_cap, ri > ric where
+# ric = N_cap/4 - 1 is the first ring with N_cap points): see `capped_ring_layout`.
+@inline function _cyl_ring_offset_index(ri::Int, gp::SpringsteelGridParameters)
+    cap = gp.max_ring_points
+    (cap <= 0 || 4 + 4 * ri <= cap) && return ri - 1
+    ric = cap ÷ 4 - 1
+    layout = gp.capped_ring_layout
+    layout === :ring_stagger && return ri - 1
+    layout === :aligned && return ric - 1
+    # :cell_stagger — global spline cell of ring ri (patchOffsetL counts whole cells)
+    return (ric - 1) + ((ri - 1) ÷ gp.mubar - (ric - 1) ÷ gp.mubar)
+end
+
+# Largest ring point count of a cylindrical grid (scratch sizing): the outermost ring.
+_cyl_max_ring_points(gp::SpringsteelGridParameters) =
+    _cyl_ring_dims(gp.iDim + gp.patchOffsetL, gp)[1]
+
+const _CAPPED_RING_LAYOUTS = (:cell_stagger, :aligned, :ring_stagger)
+const _RING_CAP_GEOMETRIES = ("RL", "RLZ", "RLR")
+
+function _validate_ring_cap(gp::SpringsteelGridParameters, geom::String)
+    gp.capped_ring_layout in _CAPPED_RING_LAYOUTS || throw(ArgumentError(
+        "Unknown capped_ring_layout $(repr(gp.capped_ring_layout)). Use one of $(_CAPPED_RING_LAYOUTS)."))
+    cap = gp.max_ring_points
+    cap == 0 && return nothing
+    geom in _RING_CAP_GEOMETRIES || throw(ArgumentError(
+        "max_ring_points is supported on the $(join(_RING_CAP_GEOMETRIES, ", ")) grids only " *
+        "(a Fourier azimuth with N = 4 + 4i points on ring i); got geometry $(repr(gp.geometry))."))
+    (cap >= 8 && cap % 4 == 0) || throw(ArgumentError(
+        "max_ring_points = $cap: must be 0 (no cap) or a multiple of 4 that is at least 8 " *
+        "(ring 1 has 8 points), so that a capped ring keeps k_max = N/4 - 1."))
+    return nothing
 end
 
 # Spherical Fourier ring dimensions at latitude theta
@@ -172,7 +217,7 @@ function _fourier_j_dims_cyl(gp::SpringsteelGridParameters)
     jDim, b_jDim = 0, 0
     for r in 1:gp.iDim
         ri = r + gp.patchOffsetL
-        lp, km = _cyl_ring_dims(ri)
+        lp, km = _cyl_ring_dims(ri, gp)
         jDim   += lp
         b_jDim += 1 + 2 * km
     end
@@ -363,7 +408,9 @@ function _update_gp(gp::SpringsteelGridParameters;
         patchOffsetR   = gp.patchOffsetR,
         i_regular_out = gp.i_regular_out,
         j_regular_out = gp.j_regular_out,
-        k_regular_out = gp.k_regular_out)
+        k_regular_out = gp.k_regular_out,
+        max_ring_points = gp.max_ring_points,
+        capped_ring_layout = gp.capped_ring_layout)
     return SpringsteelGridParameters(
         geometry       = gp.geometry,
         iMin           = gp.iMin,
@@ -408,7 +455,9 @@ function _update_gp(gp::SpringsteelGridParameters;
         i_weight       = gp.i_weight,
         wavenumber_cut = gp.wavenumber_cut,
         BCL_wavenumber = gp.BCL_wavenumber,
-        axis_regularity = gp.axis_regularity)
+        axis_regularity = gp.axis_regularity,
+        max_ring_points = max_ring_points,
+        capped_ring_layout = capped_ring_layout)
 end
 
 # Resolve the regular-output sizing sentinels (0 = auto) to geometry-aware
@@ -917,15 +966,15 @@ function _fill_fourier_rings_cyl!(rings_arr, gp::SpringsteelGridParameters,
     iDim = gp.iDim
     for r in 1:iDim
         ri = r + gp.patchOffsetL
-        lpoints, kmax_ring = _cyl_ring_dims(ri)
-        if var_kmax >= 0; kmax_ring = min(var_kmax, ri); end
+        lpoints, kcap_ring = _cyl_ring_dims(ri, gp)
+        kmax_ring = var_kmax >= 0 ? min(var_kmax, kcap_ring) : kcap_ring
         dl     = 2π / lpoints
-        offset = 0.5 * dl * (ri - 1)
+        offset = 0.5 * dl * _cyl_ring_offset_index(ri, gp)
         fp = FourierParameters(
             ymin  = offset,
             yDim  = lpoints,
             kmax  = kmax_ring,
-            bDim  = ri * 2 + 1)
+            bDim  = kcap_ring * 2 + 1)
         rings_arr[r, idx2] = _get_or_build_ring_shared(fp)
     end
 end
@@ -1086,8 +1135,19 @@ function _ring_kcap(grid::SpringsteelGrid, v::Int)
     return maximum(rings[r, col].params.kmax for r in 1:size(rings, 1))
 end
 
-# Number of this grid's rings (its first mish points) that cannot carry wavenumber k.
-_noncarrying_rings(gp::SpringsteelGridParameters, k::Int) = clamp(k - 1 - gp.patchOffsetL, 0, gp.iDim)
+# Number of this grid's rings (its first mish points) that cannot carry wavenumber k, i.e. whose
+# capacity N/4 - 1 is below k. The capacity is non-decreasing outward (= i' up to a ring cap,
+# then constant), so for every k some ring carries (k ≤ the cap's capacity) the non-carrying
+# rings are a LEADING set; above that capacity no ring carries k and the caller takes no
+# constraint (see _install_wavenumber_splines). Without a cap this is clamp(k-1-patchOffsetL,0,iDim).
+function _noncarrying_rings(gp::SpringsteelGridParameters, k::Int)
+    n = 0
+    for r in 1:gp.iDim
+        _cyl_ring_dims(r + gp.patchOffsetL, gp)[2] < k || break
+        n += 1
+    end
+    return n
+end
 
 # Give every wavenumber of an opted-in variable its own radial spline (see above). Returns the
 # grid itself, untouched, when no variable opts in. Splines are shared wherever the parameters
@@ -1711,6 +1771,7 @@ See also: [`SpringsteelGridParameters`](@ref), [`parse_geometry`](@ref),
 [`compute_derived_params`](@ref), [`SpringsteelGrid`](@ref)
 """
 function createGrid(gp::SpringsteelGridParameters)
+    _validate_ring_cap(gp, _normalize_geometry(gp.geometry))
     gp_final = compute_derived_params(gp)
     geom     = _normalize_geometry(gp_final.geometry)
     _validate_spline_filter(gp_final.spline_filter, gp_final)
@@ -1849,6 +1910,8 @@ function _subgrid_for_solution(grid::SpringsteelGrid, var_names::Vector{String})
         wavenumber_cut = _narrow_var_dict(p.wavenumber_cut, var_names),
         BCL_wavenumber = _narrow_var_dict(p.BCL_wavenumber, var_names),
         axis_regularity = _narrow_var_dict(p.axis_regularity, var_names),
+        max_ring_points = p.max_ring_points,
+        capped_ring_layout = p.capped_ring_layout,
     )
 
     return createGrid(new_p)
