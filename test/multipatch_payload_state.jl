@@ -111,21 +111,36 @@ function _ps_axis!(cfg, geom, vars)
     return cfg
 end
 
-function _ps_chain(geom, bnds; nv = 2, cells = 8)
+function _ps_chain(geom, bnds; nv = 2, cells = 8, cap = 0)
     vars = nv == 1 ? Dict("u" => 1) : Dict("u" => 1, "w" => 2)
     cfg = Dict{Symbol,Any}(:topology => :chain, :geometry => geom, :boundaries => bnds,
         :cells => cells, :vars => vars,
         :BCL => Dict(k => NaturalBC() for k in keys(vars)),
         :BCR => Dict(k => NaturalBC() for k in keys(vars)))
+    cap > 0 && (cfg[:max_ring_points] = cap)
     return _ps_fill!(createMultiGrid(_ps_axis!(cfg, geom, vars)), nv)
 end
 
-function _ps_embedded(geom)
+function _ps_embedded(geom; cap = 0)
     vars = Dict("u" => 1)
     cfg = Dict{Symbol,Any}(:topology => :embedded, :geometry => geom,
         :domains => [(0.0, 10.0), (2.0, 6.0)], :cells => [10, 8], :vars => vars,
         :BCL => Dict("u" => NaturalBC()), :BCR => Dict("u" => NaturalBC()))
+    cap > 0 && (cfg[:max_ring_points] = cap)
     return _ps_fill!(createMultiGrid(_ps_axis!(cfg, geom, vars)), 1)
+end
+
+# Every patch caps its own GLOBAL ring index i' = r + patchOffsetL; returns how many patches
+# hold both uncapped and capped rings (the cap falls inside them).
+function _ps_check_cap(mg, cap)
+    mixed = 0
+    for p in mg.mpg.patches
+        off = p.params.patchOffsetL
+        N = [p.jbasis.data[r, 1].params.yDim for r in 1:p.params.iDim]
+        @test N == [min(4 + 4(r + off), cap) for r in 1:p.params.iDim]
+        mixed += (any(<(cap), N) && any(==(cap), N))
+    end
+    return mixed
 end
 
 # Every interface of a multigrid: the payload applied by multiGridTransform!, a fresh
@@ -213,6 +228,30 @@ const _PS_COLAT  = Dict(3 => [0.0, 0.2, 0.6, 1.4], 4 => [0.0, 0.1, 0.3, 0.7, 1.5
 
     @testset "$geom both-sides child: embedded" for geom in ("RL", "RLZ", "RLR")
         check_both_sides(_ps_embedded(geom))
+    end
+
+    # Capped rings (max_ring_points) on the reused-spline cylinders: the cap falls inside a
+    # middle or inner patch, which caps its own global ring index; the payload kernels index
+    # registry slots by wavenumber, not by ring, so the fix must hold unchanged.
+    @testset "capped rings: $geom 3-patch chain (cap 112 inside patch 2)" for
+            geom in ("RL", "RLZ", "RLR")
+        mg = _ps_chain(geom, _PS_RADIAL[3]; cap = 112)
+        @test _ps_check_cap(mg, 112) == 1
+        _ps_check_chain(mg)
+    end
+    @testset "capped rings: $geom both-sides child, coarse-fine-coarse (cap 112)" for
+            geom in ("RL", "RLZ", "RLR")
+        mg = _ps_chain(geom, [0.0, 4.0, 6.0, 10.0]; nv = 1, cap = 112)
+        @test _ps_check_cap(mg, 112) == 1
+        check_both_sides(mg)
+        _ps_check_chain(mg)
+    end
+    @testset "capped rings: $geom both-sides child, embedded (cap 40)" for
+            geom in ("RL", "RLZ", "RLR")
+        mg = _ps_embedded(geom; cap = 40)
+        @test _ps_check_cap(mg, 40) >= 1
+        check_both_sides(mg)
+        _ps_check_chain(mg)
     end
 
     # The fix must keep a child whose BOTH borders are fed alive across steps: repeat the
