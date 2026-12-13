@@ -92,6 +92,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has a registry entry; the first apply builds the registry exactly as before). Measured:
   the fine middle patch's error against the exact field fell from 0.44 to 7.0e-4 (RL) and
   from 1.03 to 4.0e-3 (RLR) relative. Single-sided children are bitwise unchanged.
+- **Relocating a patch that receives border data from a parent read its coupled borders as
+  zero (RL, RLZ, RLR; capped or not).** Every relocation path (`relocate_grid`,
+  `relocate_grid!` and the patches of a multigrid `relocate_grid!`; the fast paths, the
+  per-point path behind `:bc_respecting` and the outermost patch of an `embedded_in`
+  multigrid) reads the source through an evaluation grid, a fresh
+  `createGrid(source.params)` holding a snapshot of the spectral data. A fresh grid has no wavenumber-registry entry, so the per-slot `ahat` that an
+  R3X child holds after `update_interface!`/`multiGridTransform!` was not restored before the
+  radial solves and the child's borders were evaluated with `ahat = 0`. The evaluation grid
+  now carries a deep copy of the source's registry entry for the duration of the relocation,
+  removed afterwards together with the evaluation grid's ahat-cache entries (also when the
+  relocation throws); the source's entry is not touched. The per-point path's wavenumber-0
+  out-of-bounds fill and taper now restore each vertical stripe's k = 0 slot before their
+  solve as well. Measured: a zero-shift `relocate_grid!` of a coupled multigrid (3-patch
+  chain, coarse-fine-coarse and embedded; RL, RLZ, RLR; capped and uncapped) erred by
+  3.0e-2 to 5.3e-2 of the field on every registry-carrying child and now equals one
+  transform round trip of each patch to 1.4e-15; the fast and per-point paths agree with a
+  taper, and the per-point wavenumber-0 fill equals the azimuthal mean of the coupled
+  source. Uncoupled grids (no registry entry) are bitwise unchanged. Relocated coupled
+  children change accordingly. Not fixed: the non-mutating `relocate_grid` of a child
+  returns a fresh grid with no registry entry, whose own refit applies the R3X BCs without
+  the parent's border data (0.5 to 1.0 relative at zero shift; recorded as `@test_broken`);
+  relocate the child in place or the whole multigrid.
 
 ## [1.4.0] - 2026-12-04
 

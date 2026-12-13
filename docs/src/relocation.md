@@ -177,6 +177,18 @@ relocate_grid!(mg, (2.5, 0.0); boundary=:azimuthal_mean)
 grid_center(mg)   # delegates to the innermost patch
 ```
 
+Patches that receive border data from a parent (the R3X children of a
+chain or an embedded nest, after `update_interface!` or
+`multiGridTransform!`) are read with that coupled border data, on the
+fast and the per-point paths alike: a zero-shift `relocate_grid!` of a
+coupled multigrid equals one transform round trip of every patch, to
+rounding. (Before 1.5.0 the children's coupled borders were read as
+zero, an error of 3–5 % of the field.) Relocate a child in place, or
+relocate the whole multigrid: the non-mutating `relocate_grid` of a
+child returns a fresh grid that is not part of the coupling, so its
+own refit applies the child's R3X BCs without the parent's border data
+and its values near those borders are wrong.
+
 When the multigrid is embedded in a still-larger outer environment
 grid, pass that outer grid in the configuration and the relocation
 will fall back to it for points outside every patch in the nest. This

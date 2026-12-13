@@ -845,14 +845,12 @@
     # chain and for an embedded nest). A zero-shift relocate_grid! of the multigrid should
     # then equal one in-place transform round trip of each patch, which reads that registry.
     #
-    # Patches without a registry entry (the outermost patch of a chain) do, to rounding. The
-    # registry-carrying children do NOT (measured 3.0e-2 to 5.3e-2 relative on RL, RLZ and
-    # RLR, capped or not; single- and both-sided children alike): the fast and per-point paths
-    # evaluate the source through `_make_eval_grid`, a fresh `createGrid(source.params)` that
-    # has no registry entry, so the child's coupled borders are read as zero. Copying the
-    # source's registry entry to the evaluation grid closes it to 1.4e-15 (checked outside the
-    # suite). The defect predates the RLR relocation and the payload fix (`_make_eval_grid` is
-    # unchanged since relocation was added), so it is recorded here as broken, not fixed.
+    # Patches without a registry entry (the outermost patch of a chain) did so to rounding
+    # all along. The registry-carrying children did not (3.0e-2 to 5.3e-2 relative on RL, RLZ
+    # and RLR, capped or not; single- and both-sided children alike) until the evaluation grid
+    # (`_make_eval_grid`, a fresh `createGrid(source.params)`) was given a copy of the source's
+    # registry entry: without it the child's coupled borders were read as zero. All 24 child
+    # checks below fail again with that copy removed.
     @testset "coupled multigrid: zero shift vs per-patch round trips ($geom, $kind, cap $cap)" for
             geom in ("RL", "RLZ", "RLR"), kind in (:chain3, :cfc, :embedded), cap in (0, 112)
         vars = Dict("u" => 1)
@@ -895,11 +893,155 @@
         relocate_grid!(mg, (0.0, 0.0))
         for (k, p) in enumerate(mg.mpg.patches)
             err = maximum(abs.(p.physical[:, :, 1] .- refs[k])) / maximum(abs, refs[k])
-            if coupled[k]
-                @test_broken err < 1e-12
-            else
-                @test err < 1e-12
+            @test err < 1e-12
+        end
+    end
+
+    # ── Coupled children: per-point path, taper, out-of-bounds fill, repeats, registry ──
+    #
+    # The evaluation grid carries a deep copy of the source's registry entry for the duration
+    # of one relocation only: the source's entry is not mutated, the copy and the evaluation
+    # grid's ahat-cache entries are removed afterwards (also when the relocation throws), and a
+    # grid relocated twice reads the registry again. The per-point path (`_relocate_core!`,
+    # also behind `boundary = :bc_respecting`) reads it through `evaluate_unstructured`; its
+    # wavenumber-0 out-of-bounds fill and taper restore each vertical stripe's k = 0 slot.
+    function _coupled_reloc_mg(geom, kind, cap)
+        cfg = Dict{Symbol,Any}(:geometry => geom, :vars => Dict("u" => 1),
+            :BCL => Dict("u" => NaturalBC()), :BCR => Dict("u" => NaturalBC()))
+        if kind === :embedded
+            cfg[:topology] = :embedded
+            cfg[:domains] = [(0.0, 10.0), (2.0, 6.0)]; cfg[:cells] = [10, 8]
+        else
+            cfg[:topology] = :chain; cfg[:cells] = 8
+            cfg[:boundaries] = [0.0, 4.0, 6.0, 10.0]
+        end
+        cap > 0 && (cfg[:max_ring_points] = cap)
+        if geom == "RLR"
+            cfg[:kMin] = 0.0; cfg[:kMax] = 2.0; cfg[:num_cells_k] = 6
+        elseif geom == "RLZ"
+            cfg[:kMin] = 0.0; cfg[:kMax] = 2.0; cfg[:kDim] = 8
+            cfg[:BCB] = Dict("u" => Chebyshev.R0); cfg[:BCT] = Dict("u" => Chebyshev.R0)
+        end
+        mg = createMultiGrid(cfg)
+        for p in mg.mpg.patches
+            pts = getGridpoints(p)
+            for i in axes(pts, 1)
+                z = size(pts, 2) == 3 ? pts[i, 3] : 0.0
+                p.physical[i, 1, 1] = exp(-pts[i, 1] / 3) * (1 + z + cos(3z)) *
+                    (1 + 0.5cos(pts[i, 2]) + 0.3sin(2pts[i, 2]) + 0.2cos(3pts[i, 2]))
             end
         end
+        spectralTransform!(mg)
+        multiGridTransform!(mg)
+        return mg
+    end
+    function _roundtrip_keep!(p)
+        saved = (copy(p.spectral), copy(p.physical))
+        spectralTransform!(p); gridTransform!(p)
+        ref = copy(p.physical[:, :, 1])
+        p.spectral .= saved[1]; p.physical .= saved[2]
+        return ref
+    end
+    _relerr(a, b) = maximum(abs.(a .- b)) / maximum(abs, b)
+
+    @testset "coupled child relocation: paths, taper, fill, repeat, registry ($geom, $kind, cap $cap)" for
+            geom in ("RL", "RLZ", "RLR"), kind in (:cfc, :embedded), cap in (0, 112)
+        REG = Springsteel._WN_AHAT_REGISTRY
+        CACHE = Springsteel._AHAT_CACHE
+        mg = _coupled_reloc_mg(geom, kind, cap)
+        p = mg.mpg.patches[findfirst(Springsteel._has_wavenumber_ahat, mg.mpg.patches)]
+        is3d = geom != "RL"
+        ref = _roundtrip_keep!(p)
+        saved = (copy(p.spectral), copy(p.physical))
+        restore!() = (p.spectral .= saved[1]; p.physical .= saved[2])
+        snapshot = deepcopy(REG[objectid(p)])
+        n_reg = length(REG); n_cache = length(CACHE)
+
+        # per-point path, zero shift, in place: one round trip
+        Springsteel._relocate_core!(p, p, (0.0, 0.0); boundary = :azimuthal_mean,
+                                    out_of_bounds = :nan)
+        @test _relerr(p.physical[:, :, 1], ref) < 1e-12
+        restore!()
+
+        # The non-mutating relocate_grid returns a fresh createGrid(p.params), which has no
+        # registry entry: its own refit applies the child's R3X BCs with zero border data
+        # (0.5 to 1.0 relative here, as before the evaluation-grid fix). The evaluation is
+        # right; the returned grid is not coupled. Recorded, not fixed: giving it the entry
+        # would tie a registry entry's lifetime to a user-owned grid.
+        @test_broken _relerr(relocate_grid(p, (0.0, 0.0)).physical[:, :, 1], ref) < 1e-12
+
+        # taper (outer two cells blended with the wavenumber-0 part): fast == per-point
+        relocate_grid!(p, (0.0, 0.0); taper_width = 2)
+        fast_t = copy(p.physical[:, :, 1]); restore!()
+        Springsteel._relocate_core!(p, p, (0.0, 0.0); boundary = :azimuthal_mean,
+                                    out_of_bounds = :nan, taper_width = 2)
+        slow_t = copy(p.physical[:, :, 1]); restore!()
+        @test _relerr(fast_t, ref) > 1e-3          # the taper acts
+        @test _relerr(slow_t, fast_t) < 1e-12
+        @test length(REG) == n_reg && length(CACHE) == n_cache
+
+        # per-point wavenumber-0 fill against the azimuthal mean of the coupled source
+        spectral_copy = copy(p.spectral)
+        ev = Springsteel._make_eval_grid(p, spectral_copy)
+        @test Springsteel._wavenumber_ahat_matrix(ev, 1) == snapshot[1]
+        @test Springsteel._wavenumber_ahat_matrix(ev, 1) !== REG[objectid(p)][1]   # a copy
+        pts = getGridpoints(p)
+        idx = collect(1:7:size(pts, 1))
+        tgt = createGrid(p.params)
+        try
+            Springsteel._fill_oob_azimuthal_mean!(tgt, ev, spectral_copy, 1, p.params,
+                                                  pts, idx, is3d)
+        finally
+            Springsteel._release_eval_grid!(ev)
+        end
+        @test !haskey(REG, objectid(ev))
+        nλ = 2 * (p.params.iDim + p.params.patchOffsetL) + 3
+        λs = [2π * (j - 1) / nλ for j in 1:nλ]
+        a0_err = 0.0
+        for i in idx
+            q = is3d ? hcat(fill(pts[i, 1], nλ), λs, fill(pts[i, 3], nλ)) :
+                       hcat(fill(pts[i, 1], nλ), λs)
+            a0 = sum(evaluate_unstructured(p, q; vars = ["u"])[:, 1]) / nλ
+            a0_err = max(a0_err, abs(tgt.physical[i, 1, 1] - a0))
+        end
+        @test a0_err / maximum(abs, ref) < 1e-12
+
+        # relocated twice (fast path, through the multigrid): the second reads the registry again
+        n_reg = length(REG); n_cache = length(CACHE)
+        relocate_grid!(mg, (0.0, 0.0))
+        ref2 = _roundtrip_keep!(p)
+        relocate_grid!(mg, (0.0, 0.0))
+        @test _relerr(p.physical[:, :, 1], ref2) < 1e-12
+        # a shifted relocation, every out-of-bounds option and the per-point path
+        for b in (:nearest, :azimuthal_mean, :bc_respecting, :nan)
+            relocate_grid!(p, (0.4, -0.3); boundary = b, taper_width = 1)
+        end
+
+        # the source's entry is untouched and nothing outlives a relocation
+        @test REG[objectid(p)] == snapshot
+        @test length(REG) == n_reg
+        @test length(CACHE) == n_cache
+    end
+
+    @testset "uncoupled relocation leaves no registry or cache entries ($geom)" for
+            geom in ("RL", "RLZ", "RLR")
+        REG = Springsteel._WN_AHAT_REGISTRY
+        CACHE = Springsteel._AHAT_CACHE
+        mg = _coupled_reloc_mg(geom, :cfc, 0)
+        p = mg.mpg.patches[end]                      # outermost: no registry entry
+        @test !Springsteel._has_wavenumber_ahat(p)
+        n_reg = length(REG); n_cache = length(CACHE)
+        g = relocate_grid(p, (0.4, -0.3))
+        relocate_grid!(p, (0.4, -0.3); taper_width = 1)
+        relocate_grid!(p, (0.4, -0.3); boundary = :nearest)
+        @test !Springsteel._has_wavenumber_ahat(g)
+        @test length(REG) == n_reg
+        @test length(CACHE) == n_cache
+        # a relocation that throws after the evaluation grid exists (free R0 outer BC under
+        # :bc_respecting with out-of-bounds points) still releases it
+        @test_throws ArgumentError relocate_grid(make_rl_vortex(), (8.0, 0.0);
+                                                 boundary = :bc_respecting)
+        @test length(REG) == n_reg
+        @test length(CACHE) == n_cache
     end
 end

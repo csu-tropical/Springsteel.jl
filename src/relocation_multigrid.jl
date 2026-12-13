@@ -98,65 +98,69 @@ function _relocate_patch_with_outer!(patch::SpringsteelGrid,
 
     spectral_copy = copy(patch.spectral)
     source_eval = _make_eval_grid(patch, spectral_copy)
+    try
 
-    pts = getGridpoints(patch)
-    nphys = size(pts, 1)
-    is_3d = !(patch.kbasis isa NoBasisArray)
-    ndims_grid = is_3d ? 3 : 2
+        pts = getGridpoints(patch)
+        nphys = size(pts, 1)
+        is_3d = !(patch.kbasis isa NoBasisArray)
+        ndims_grid = is_3d ? 3 : 2
 
-    src_pts = zeros(Float64, nphys, ndims_grid)
-    oob_mask = falses(nphys)
-    r_old_arr = zeros(Float64, nphys)
+        src_pts = zeros(Float64, nphys, ndims_grid)
+        oob_mask = falses(nphys)
+        r_old_arr = zeros(Float64, nphys)
 
-    for i in 1:nphys
-        r_new = pts[i, 1]
-        λ_new = pts[i, 2]
-        x_old = r_new * cos(λ_new) + Δx
-        y_old = r_new * sin(λ_new) + Δy
-        r_old = sqrt(x_old^2 + y_old^2)
-        λ_old = atan(y_old, x_old)
-        r_old_arr[i] = r_old
+        for i in 1:nphys
+            r_new = pts[i, 1]
+            λ_new = pts[i, 2]
+            x_old = r_new * cos(λ_new) + Δx
+            y_old = r_new * sin(λ_new) + Δy
+            r_old = sqrt(x_old^2 + y_old^2)
+            λ_old = atan(y_old, x_old)
+            r_old_arr[i] = r_old
 
-        if r_old > gp.iMax || r_old < gp.iMin
-            oob_mask[i] = true
-        end
+            if r_old > gp.iMax || r_old < gp.iMin
+                oob_mask[i] = true
+            end
 
-        src_pts[i, 1] = clamp(r_old, gp.iMin, gp.iMax)
-        src_pts[i, 2] = λ_old
-        if is_3d
-            src_pts[i, 3] = pts[i, 3]
-        end
-    end
-
-    ib_mask = .!oob_mask
-
-    for vname in sort(collect(keys(gp.vars)))
-        sv = gp.vars[vname]
-
-        if any(ib_mask)
-            ib_idx = findall(ib_mask)
-            pts_ib = src_pts[ib_idx, :]
-            vals_ib = evaluate_unstructured(source_eval, pts_ib;
-                                            vars=[vname], out_of_bounds=:nan)
-            for (k, idx) in enumerate(ib_idx)
-                patch.physical[idx, sv, 1] = vals_ib[k, sv]
+            src_pts[i, 1] = clamp(r_old, gp.iMin, gp.iMax)
+            src_pts[i, 2] = λ_old
+            if is_3d
+                src_pts[i, 3] = pts[i, 3]
             end
         end
 
-        if any(oob_mask)
-            _fill_oob_from_outer!(patch, outer_grid, sv, gp,
-                                  pts, oob_mask, new_center, is_3d)
-        end
+        ib_mask = .!oob_mask
 
-        if taper_width > 0 && boundary ∈ (:azimuthal_mean, :nearest)
-            taper_r_start = gp.iMax - taper_width * (gp.iMax - gp.iMin) / gp.num_cells
-            _apply_taper!(patch, source_eval, spectral_copy, sv, gp,
-                          pts, r_old_arr, taper_r_start, is_3d)
-        end
+        for vname in sort(collect(keys(gp.vars)))
+            sv = gp.vars[vname]
 
-        for d in 2:size(patch.physical, 3)
-            patch.physical[:, sv, d] .= NaN
+            if any(ib_mask)
+                ib_idx = findall(ib_mask)
+                pts_ib = src_pts[ib_idx, :]
+                vals_ib = evaluate_unstructured(source_eval, pts_ib;
+                                                vars=[vname], out_of_bounds=:nan)
+                for (k, idx) in enumerate(ib_idx)
+                    patch.physical[idx, sv, 1] = vals_ib[k, sv]
+                end
+            end
+
+            if any(oob_mask)
+                _fill_oob_from_outer!(patch, outer_grid, sv, gp,
+                                      pts, oob_mask, new_center, is_3d)
+            end
+
+            if taper_width > 0 && boundary ∈ (:azimuthal_mean, :nearest)
+                taper_r_start = gp.iMax - taper_width * (gp.iMax - gp.iMin) / gp.num_cells
+                _apply_taper!(patch, source_eval, spectral_copy, sv, gp,
+                              pts, r_old_arr, taper_r_start, is_3d)
+            end
+
+            for d in 2:size(patch.physical, 3)
+                patch.physical[:, sv, d] .= NaN
+            end
         end
+    finally
+        _release_eval_grid!(source_eval)
     end
 
     spectralTransform!(patch)

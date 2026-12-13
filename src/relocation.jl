@@ -164,121 +164,125 @@ function _relocate_rl_fast!(target::_RL_Grid, source::_RL_Grid,
 
     spectral_copy = copy(source.spectral)
     eval_grid = _make_eval_grid(source, spectral_copy)
+    try
 
-    n_kslots = 1 + 2 * kDim
-    dr = (gp.iMax - gp.iMin) / gp.num_cells
-    taper_r_start = taper_width > 0 ? gp.iMax - taper_width * dr : gp.iMax
+        n_kslots = 1 + 2 * kDim
+        dr = (gp.iMax - gp.iMin) / gp.num_cells
+        taper_r_start = taper_width > 0 ? gp.iMax - taper_width * dr : gp.iMax
 
-    max_lpoints = _cyl_max_ring_points(gp)
-    r_src = Vector{Float64}(undef, max_lpoints)
-    λ_src = Vector{Float64}(undef, max_lpoints)
-    oob   = falses(max_lpoints)
-    ak    = zeros(Float64, max_lpoints, n_kslots)
+        max_lpoints = _cyl_max_ring_points(gp)
+        r_src = Vector{Float64}(undef, max_lpoints)
+        λ_src = Vector{Float64}(undef, max_lpoints)
+        oob   = falses(max_lpoints)
+        ak    = zeros(Float64, max_lpoints, n_kslots)
 
-    for vname in sort(collect(keys(gp.vars)))
-        sv = gp.vars[vname]
-        a_cache = _get_ahat_cache_rl(eval_grid, sv)
-        sp0 = eval_grid.ibasis.data[1, sv]
+        for vname in sort(collect(keys(gp.vars)))
+            sv = gp.vars[vname]
+            a_cache = _get_ahat_cache_rl(eval_grid, sv)
+            sp0 = eval_grid.ibasis.data[1, sv]
 
-        flat = 0
-        for r in 1:iDim
-            lpoints = target.jbasis.data[r, 1].params.yDim
-            r_mish = target.ibasis.data[1, 1].mishPoints[r]
+            flat = 0
+            for r in 1:iDim
+                lpoints = target.jbasis.data[r, 1].params.yDim
+                r_mish = target.ibasis.data[1, 1].mishPoints[r]
 
-            fill!(oob, false)
+                fill!(oob, false)
 
-            for l in 1:lpoints
-                λ_new = target.jbasis.data[r, 1].mishPoints[l]
-                x_old = r_mish * cos(λ_new) + Δx
-                y_old = r_mish * sin(λ_new) + Δy
-                r_old = sqrt(x_old^2 + y_old^2)
-                λ_old = atan(y_old, x_old)
+                for l in 1:lpoints
+                    λ_new = target.jbasis.data[r, 1].mishPoints[l]
+                    x_old = r_mish * cos(λ_new) + Δx
+                    y_old = r_mish * sin(λ_new) + Δy
+                    r_old = sqrt(x_old^2 + y_old^2)
+                    λ_old = atan(y_old, x_old)
 
-                if r_old > gp.iMax || r_old < gp.iMin
-                    oob[l] = true
-                    r_src[l] = clamp(r_old, gp.iMin + 1e-10, gp.iMax - 1e-10)
-                else
-                    r_src[l] = r_old
+                    if r_old > gp.iMax || r_old < gp.iMin
+                        oob[l] = true
+                        r_src[l] = clamp(r_old, gp.iMin + 1e-10, gp.iMax - 1e-10)
+                    else
+                        r_src[l] = r_old
+                    end
+                    λ_src[l] = λ_old
                 end
-                λ_src[l] = λ_old
-            end
 
-            for col in 1:n_kslots
-                for row in 1:lpoints
-                    ak[row, col] = 0.0
+                for col in 1:n_kslots
+                    for row in 1:lpoints
+                        ak[row, col] = 0.0
+                    end
                 end
-            end
 
-            n_ib = 0
-            for l in 1:lpoints
-                if !oob[l]; n_ib += 1; end
-            end
-
-            if n_ib == lpoints
-                r_view = view(r_src, 1:lpoints)
-                for slot in 1:n_kslots
-                    CubicBSpline.SItransform(sp0.params, view(a_cache, :, slot),
-                                             r_view, view(ak, 1:lpoints, slot))
+                n_ib = 0
+                for l in 1:lpoints
+                    if !oob[l]; n_ib += 1; end
                 end
-            elseif n_ib > 0
-                for slot in 1:n_kslots
-                    for l in 1:lpoints
-                        if !oob[l]
-                            ak[l, slot] = CubicBSpline.SItransform(
-                                sp0.params, view(a_cache, :, slot), r_src[l], 0)
+
+                if n_ib == lpoints
+                    r_view = view(r_src, 1:lpoints)
+                    for slot in 1:n_kslots
+                        CubicBSpline.SItransform(sp0.params, view(a_cache, :, slot),
+                                                 r_view, view(ak, 1:lpoints, slot))
+                    end
+                elseif n_ib > 0
+                    for slot in 1:n_kslots
+                        for l in 1:lpoints
+                            if !oob[l]
+                                ak[l, slot] = CubicBSpline.SItransform(
+                                    sp0.params, view(a_cache, :, slot), r_src[l], 0)
+                            end
                         end
                     end
                 end
-            end
 
-            # FFTW halfcomplex convention: the sine slot holds MINUS the sine
-            # amplitude, so the synthesis is a0 + Σ 2(aR cos kλ − aI sin kλ), as in
-            # _eval_unstructured_rl and evaluate_grid_points. The former `+ sin`
-            # evaluated the source at (x, −y).
-            for l in 1:lpoints
-                idx = flat + l
-                if oob[l]
-                    if boundary == :nan
-                        target.physical[idx, sv, 1] = NaN
-                    elseif boundary == :azimuthal_mean
-                        r_eval = r_src[l]
-                        target.physical[idx, sv, 1] = CubicBSpline.SItransform(
-                            sp0.params, view(a_cache, :, 1), r_eval, 0)
-                    elseif boundary == :nearest
-                        for slot in 1:n_kslots
-                            ak[l, slot] = CubicBSpline.SItransform(
-                                sp0.params, view(a_cache, :, slot), r_src[l], 0)
+                # FFTW halfcomplex convention: the sine slot holds MINUS the sine
+                # amplitude, so the synthesis is a0 + Σ 2(aR cos kλ − aI sin kλ), as in
+                # _eval_unstructured_rl and evaluate_grid_points. The former `+ sin`
+                # evaluated the source at (x, −y).
+                for l in 1:lpoints
+                    idx = flat + l
+                    if oob[l]
+                        if boundary == :nan
+                            target.physical[idx, sv, 1] = NaN
+                        elseif boundary == :azimuthal_mean
+                            r_eval = r_src[l]
+                            target.physical[idx, sv, 1] = CubicBSpline.SItransform(
+                                sp0.params, view(a_cache, :, 1), r_eval, 0)
+                        elseif boundary == :nearest
+                            for slot in 1:n_kslots
+                                ak[l, slot] = CubicBSpline.SItransform(
+                                    sp0.params, view(a_cache, :, slot), r_src[l], 0)
+                            end
+                            f = ak[l, 1]
+                            λ = λ_src[l]
+                            for k in 1:kDim
+                                f += 2.0 * (ak[l, 2k] * cos(k * λ) - ak[l, 2k + 1] * sin(k * λ))
+                            end
+                            target.physical[idx, sv, 1] = f
                         end
+                    else
                         f = ak[l, 1]
                         λ = λ_src[l]
                         for k in 1:kDim
                             f += 2.0 * (ak[l, 2k] * cos(k * λ) - ak[l, 2k + 1] * sin(k * λ))
                         end
                         target.physical[idx, sv, 1] = f
-                    end
-                else
-                    f = ak[l, 1]
-                    λ = λ_src[l]
-                    for k in 1:kDim
-                        f += 2.0 * (ak[l, 2k] * cos(k * λ) - ak[l, 2k + 1] * sin(k * λ))
-                    end
-                    target.physical[idx, sv, 1] = f
 
-                    if taper_width > 0 && r_src[l] > taper_r_start
-                        w = 0.5 * (1.0 + cos(π * (r_src[l] - taper_r_start) / (gp.iMax - taper_r_start)))
-                        azm_val = CubicBSpline.SItransform(
-                            sp0.params, view(a_cache, :, 1), r_src[l], 0)
-                        target.physical[idx, sv, 1] = w * f + (1.0 - w) * azm_val
+                        if taper_width > 0 && r_src[l] > taper_r_start
+                            w = 0.5 * (1.0 + cos(π * (r_src[l] - taper_r_start) / (gp.iMax - taper_r_start)))
+                            azm_val = CubicBSpline.SItransform(
+                                sp0.params, view(a_cache, :, 1), r_src[l], 0)
+                            target.physical[idx, sv, 1] = w * f + (1.0 - w) * azm_val
+                        end
                     end
                 end
+
+                flat += lpoints
             end
 
-            flat += lpoints
+            for d in 2:size(target.physical, 3)
+                target.physical[:, sv, d] .= NaN
+            end
         end
-
-        for d in 2:size(target.physical, 3)
-            target.physical[:, sv, d] .= NaN
-        end
+    finally
+        _release_eval_grid!(eval_grid)
     end
 
     spectralTransform!(target)
@@ -305,143 +309,147 @@ function _relocate_rlz_fast!(target::_RLZ_Grid_Reloc, source::_RLZ_Grid_Reloc,
 
     spectral_copy = copy(source.spectral)
     eval_grid = _make_eval_grid(source, spectral_copy)
+    try
 
-    n_kslots = 1 + 2 * kDim_wn
-    dr = (gp.iMax - gp.iMin) / gp.num_cells
-    taper_r_start = taper_width > 0 ? gp.iMax - taper_width * dr : gp.iMax
+        n_kslots = 1 + 2 * kDim_wn
+        dr = (gp.iMax - gp.iMin) / gp.num_cells
+        taper_r_start = taper_width > 0 ? gp.iMax - taper_width * dr : gp.iMax
 
-    max_lpoints = _cyl_max_ring_points(gp)
-    r_src = Vector{Float64}(undef, max_lpoints)
-    λ_src = Vector{Float64}(undef, max_lpoints)
-    oob   = falses(max_lpoints)
-    ak    = zeros(Float64, max_lpoints, b_kDim, n_kslots)
-    fourier_vals = zeros(Float64, max_lpoints, b_kDim)
-    cheb_out = zeros(Float64, kDim_z)
+        max_lpoints = _cyl_max_ring_points(gp)
+        r_src = Vector{Float64}(undef, max_lpoints)
+        λ_src = Vector{Float64}(undef, max_lpoints)
+        oob   = falses(max_lpoints)
+        ak    = zeros(Float64, max_lpoints, b_kDim, n_kslots)
+        fourier_vals = zeros(Float64, max_lpoints, b_kDim)
+        cheb_out = zeros(Float64, kDim_z)
 
-    z_pts = target.kbasis.data[1].mishPoints
-    cheb_col = eval_grid.kbasis.data[1]
+        z_pts = target.kbasis.data[1].mishPoints
+        cheb_col = eval_grid.kbasis.data[1]
 
-    for vname in sort(collect(keys(gp.vars)))
-        sv = gp.vars[vname]
-        a_cache = _get_ahat_cache_rlz(eval_grid, sv)
-        sp0 = eval_grid.ibasis.data[1, sv]
-        cheb_col_v = eval_grid.kbasis.data[sv]
+        for vname in sort(collect(keys(gp.vars)))
+            sv = gp.vars[vname]
+            a_cache = _get_ahat_cache_rlz(eval_grid, sv)
+            sp0 = eval_grid.ibasis.data[1, sv]
+            cheb_col_v = eval_grid.kbasis.data[sv]
 
-        flat = 0
-        for r in 1:iDim
-            lpoints = target.jbasis.data[r, 1].params.yDim
-            r_mish = target.ibasis.data[1, 1].mishPoints[r]
+            flat = 0
+            for r in 1:iDim
+                lpoints = target.jbasis.data[r, 1].params.yDim
+                r_mish = target.ibasis.data[1, 1].mishPoints[r]
 
-            fill!(oob, false)
-            for l in 1:lpoints
-                λ_new = target.jbasis.data[r, 1].mishPoints[l]
-                x_old = r_mish * cos(λ_new) + Δx
-                y_old = r_mish * sin(λ_new) + Δy
-                r_old = sqrt(x_old^2 + y_old^2)
-                r_src[l] = r_old
-                λ_src[l] = atan(y_old, x_old)
-                if r_old > gp.iMax || r_old < gp.iMin
-                    oob[l] = true
-                    r_src[l] = clamp(r_old, gp.iMin + 1e-10, gp.iMax - 1e-10)
-                end
-            end
-
-            for z_b in 1:b_kDim
-                for slot in 1:n_kslots
-                    for l in 1:lpoints; ak[l, z_b, slot] = 0.0; end
-                end
-            end
-
-            # Out-of-bounds points carry the clamped source radius, at which
-            # `:azimuthal_mean` (k = 0) and `:nearest` (all k) read the source, as
-            # in _relocate_rl_fast!. Only `:nan` can skip them.
-            n_ib = count(l -> !oob[l], 1:lpoints)
-            if n_ib == lpoints || boundary != :nan
-                r_view = view(r_src, 1:lpoints)
-                for z_b in 1:b_kDim
-                    stripe_offset = (z_b - 1) * n_kslots
-                    for slot in 1:n_kslots
-                        CubicBSpline.SItransform(sp0.params,
-                            view(a_cache, :, stripe_offset + slot),
-                            r_view, view(ak, 1:lpoints, z_b, slot))
+                fill!(oob, false)
+                for l in 1:lpoints
+                    λ_new = target.jbasis.data[r, 1].mishPoints[l]
+                    x_old = r_mish * cos(λ_new) + Δx
+                    y_old = r_mish * sin(λ_new) + Δy
+                    r_old = sqrt(x_old^2 + y_old^2)
+                    r_src[l] = r_old
+                    λ_src[l] = atan(y_old, x_old)
+                    if r_old > gp.iMax || r_old < gp.iMin
+                        oob[l] = true
+                        r_src[l] = clamp(r_old, gp.iMin + 1e-10, gp.iMax - 1e-10)
                     end
                 end
-            elseif n_ib > 0
+
                 for z_b in 1:b_kDim
-                    stripe_offset = (z_b - 1) * n_kslots
                     for slot in 1:n_kslots
-                        for l in 1:lpoints
-                            if !oob[l]
-                                ak[l, z_b, slot] = CubicBSpline.SItransform(
-                                    sp0.params, view(a_cache, :, stripe_offset + slot),
-                                    r_src[l], 0)
+                        for l in 1:lpoints; ak[l, z_b, slot] = 0.0; end
+                    end
+                end
+
+                # Out-of-bounds points carry the clamped source radius, at which
+                # `:azimuthal_mean` (k = 0) and `:nearest` (all k) read the source, as
+                # in _relocate_rl_fast!. Only `:nan` can skip them.
+                n_ib = count(l -> !oob[l], 1:lpoints)
+                if n_ib == lpoints || boundary != :nan
+                    r_view = view(r_src, 1:lpoints)
+                    for z_b in 1:b_kDim
+                        stripe_offset = (z_b - 1) * n_kslots
+                        for slot in 1:n_kslots
+                            CubicBSpline.SItransform(sp0.params,
+                                view(a_cache, :, stripe_offset + slot),
+                                r_view, view(ak, 1:lpoints, z_b, slot))
+                        end
+                    end
+                elseif n_ib > 0
+                    for z_b in 1:b_kDim
+                        stripe_offset = (z_b - 1) * n_kslots
+                        for slot in 1:n_kslots
+                            for l in 1:lpoints
+                                if !oob[l]
+                                    ak[l, z_b, slot] = CubicBSpline.SItransform(
+                                        sp0.params, view(a_cache, :, stripe_offset + slot),
+                                        r_src[l], 0)
+                                end
                             end
                         end
                     end
                 end
-            end
 
-            for l in 1:lpoints
-                for z_b in 1:b_kDim
-                    fourier_vals[l, z_b] = 0.0
-                end
-            end
-
-            for l in 1:lpoints
-                if oob[l] && boundary == :nan
-                    for z in 1:kDim_z
-                        target.physical[flat + (l-1)*kDim_z + z, sv, 1] = NaN
-                    end
-                    continue
-                end
-
-                λ = λ_src[l]
-                # FFTW halfcomplex: the sine slot holds MINUS the sine amplitude
-                # (see _relocate_rl_fast!), so the synthesis subtracts the sine term.
-                for z_b in 1:b_kDim
-                    if oob[l] && boundary == :azimuthal_mean
-                        fourier_vals[l, z_b] = ak[l, z_b, 1]
-                    else
-                        val = ak[l, z_b, 1]
-                        for k in 1:kDim_wn
-                            val += 2.0 * (ak[l, z_b, 2k] * cos(k * λ) -
-                                          ak[l, z_b, 2k + 1] * sin(k * λ))
-                        end
-                        fourier_vals[l, z_b] = val
-                    end
-                end
-
-                for z_b in 1:b_kDim
-                    cheb_col_v.b[z_b] = fourier_vals[l, z_b]
-                end
-                CAtransform!(cheb_col_v)
-
-                for z in 1:kDim_z
-                    target.physical[flat + (l-1)*kDim_z + z, sv, 1] =
-                        _cheb_eval_single(cheb_col_v, z_pts[z])
-                end
-
-                if taper_width > 0 && !oob[l] && r_src[l] > taper_r_start
-                    w = 0.5 * (1.0 + cos(π * (r_src[l] - taper_r_start) / (gp.iMax - taper_r_start)))
+                for l in 1:lpoints
                     for z_b in 1:b_kDim
-                        cheb_col_v.b[z_b] = ak[l, z_b, 1]
+                        fourier_vals[l, z_b] = 0.0
+                    end
+                end
+
+                for l in 1:lpoints
+                    if oob[l] && boundary == :nan
+                        for z in 1:kDim_z
+                            target.physical[flat + (l-1)*kDim_z + z, sv, 1] = NaN
+                        end
+                        continue
+                    end
+
+                    λ = λ_src[l]
+                    # FFTW halfcomplex: the sine slot holds MINUS the sine amplitude
+                    # (see _relocate_rl_fast!), so the synthesis subtracts the sine term.
+                    for z_b in 1:b_kDim
+                        if oob[l] && boundary == :azimuthal_mean
+                            fourier_vals[l, z_b] = ak[l, z_b, 1]
+                        else
+                            val = ak[l, z_b, 1]
+                            for k in 1:kDim_wn
+                                val += 2.0 * (ak[l, z_b, 2k] * cos(k * λ) -
+                                              ak[l, z_b, 2k + 1] * sin(k * λ))
+                            end
+                            fourier_vals[l, z_b] = val
+                        end
+                    end
+
+                    for z_b in 1:b_kDim
+                        cheb_col_v.b[z_b] = fourier_vals[l, z_b]
                     end
                     CAtransform!(cheb_col_v)
+
                     for z in 1:kDim_z
-                        azm_val = _cheb_eval_single(cheb_col_v, z_pts[z])
-                        idx = flat + (l-1)*kDim_z + z
-                        target.physical[idx, sv, 1] =
-                            w * target.physical[idx, sv, 1] + (1.0 - w) * azm_val
+                        target.physical[flat + (l-1)*kDim_z + z, sv, 1] =
+                            _cheb_eval_single(cheb_col_v, z_pts[z])
+                    end
+
+                    if taper_width > 0 && !oob[l] && r_src[l] > taper_r_start
+                        w = 0.5 * (1.0 + cos(π * (r_src[l] - taper_r_start) / (gp.iMax - taper_r_start)))
+                        for z_b in 1:b_kDim
+                            cheb_col_v.b[z_b] = ak[l, z_b, 1]
+                        end
+                        CAtransform!(cheb_col_v)
+                        for z in 1:kDim_z
+                            azm_val = _cheb_eval_single(cheb_col_v, z_pts[z])
+                            idx = flat + (l-1)*kDim_z + z
+                            target.physical[idx, sv, 1] =
+                                w * target.physical[idx, sv, 1] + (1.0 - w) * azm_val
+                        end
                     end
                 end
+
+                flat += lpoints * kDim_z
             end
 
-            flat += lpoints * kDim_z
+            for d in 2:size(target.physical, 3)
+                target.physical[:, sv, d] .= NaN
+            end
         end
-
-        for d in 2:size(target.physical, 3)
-            target.physical[:, sv, d] .= NaN
-        end
+    finally
+        _release_eval_grid!(eval_grid)
     end
 
     spectralTransform!(target)
@@ -485,33 +493,37 @@ function _relocate_rlr_fast!(target::_RLR_Grid_Reloc, source::_RLR_Grid_Reloc,
 
     spectral_copy = copy(source.spectral)
     eval_grid = _make_eval_grid(source, spectral_copy)
+    try
 
-    n_kslots = 1 + 2 * kDim_wn
-    dr = (gp.iMax - gp.iMin) / gp.num_cells
-    taper_r_start = taper_width > 0 ? gp.iMax - taper_width * dr : gp.iMax
+        n_kslots = 1 + 2 * kDim_wn
+        dr = (gp.iMax - gp.iMin) / gp.num_cells
+        taper_r_start = taper_width > 0 ? gp.iMax - taper_width * dr : gp.iMax
 
-    max_lpoints = maximum(target.jbasis.data[r, 1].params.yDim for r in 1:iDim)
-    r_src = Vector{Float64}(undef, max_lpoints)
-    λ_src = Vector{Float64}(undef, max_lpoints)
-    oob   = falses(max_lpoints)
-    ak    = zeros(Float64, max_lpoints, b_kDim, n_kslots)
-    azm   = zeros(Float64, kDim_z)
-    cs    = zeros(Float64, kDim_wn)
-    sn    = zeros(Float64, kDim_wn)
+        max_lpoints = maximum(target.jbasis.data[r, 1].params.yDim for r in 1:iDim)
+        r_src = Vector{Float64}(undef, max_lpoints)
+        λ_src = Vector{Float64}(undef, max_lpoints)
+        oob   = falses(max_lpoints)
+        ak    = zeros(Float64, max_lpoints, b_kDim, n_kslots)
+        azm   = zeros(Float64, kDim_z)
+        cs    = zeros(Float64, kDim_wn)
+        sn    = zeros(Float64, kDim_wn)
 
-    r_mish = target.ibasis.data[1, 1].mishPoints
-    rings = [target.jbasis.data[r, 1] for r in 1:iDim]
-    for vname in sort(collect(keys(gp.vars)))
-        sv = gp.vars[vname]
-        a_cache = _get_ahat_cache_rlz(eval_grid, sv)
-        sp0 = eval_grid.ibasis.data[1, sv]
-        kspl = eval_grid.kbasis.data[sv]
-        length(kspl.uMish) == kDim_z || throw(DimensionMismatch(
-            "RLR vertical spline has $(length(kspl.uMish)) mish points, kDim = $kDim_z"))
-        # function barrier: the basis containers are abstractly typed
-        _relocate_rlr_var!(target.physical, sv, rings, r_mish, sp0.params, a_cache, kspl,
-                           Δx, Δy, gp.iMin, gp.iMax, kDim_wn, b_kDim, kDim_z, boundary,
-                           taper_width, taper_r_start, r_src, λ_src, oob, ak, azm, cs, sn)
+        r_mish = target.ibasis.data[1, 1].mishPoints
+        rings = [target.jbasis.data[r, 1] for r in 1:iDim]
+        for vname in sort(collect(keys(gp.vars)))
+            sv = gp.vars[vname]
+            a_cache = _get_ahat_cache_rlz(eval_grid, sv)
+            sp0 = eval_grid.ibasis.data[1, sv]
+            kspl = eval_grid.kbasis.data[sv]
+            length(kspl.uMish) == kDim_z || throw(DimensionMismatch(
+                "RLR vertical spline has $(length(kspl.uMish)) mish points, kDim = $kDim_z"))
+            # function barrier: the basis containers are abstractly typed
+            _relocate_rlr_var!(target.physical, sv, rings, r_mish, sp0.params, a_cache, kspl,
+                               Δx, Δy, gp.iMin, gp.iMax, kDim_wn, b_kDim, kDim_z, boundary,
+                               taper_width, taper_r_start, r_src, λ_src, oob, ak, azm, cs, sn)
+        end
+    finally
+        _release_eval_grid!(eval_grid)
     end
 
     spectralTransform!(target)
@@ -682,36 +694,40 @@ function _relocate_core!(target::SpringsteelGrid, source::SpringsteelGrid,
     end
 
     source_eval = _make_eval_grid(source, spectral_copy)
+    try
 
-    ib_mask = .!oob_mask
-    any_ib = any(ib_mask)
+        ib_mask = .!oob_mask
+        any_ib = any(ib_mask)
 
-    for vname in sort(collect(keys(gp.vars)))
-        sv = gp.vars[vname]
+        for vname in sort(collect(keys(gp.vars)))
+            sv = gp.vars[vname]
 
-        if any_ib
-            ib_idx = findall(ib_mask)
-            pts_ib = src_pts[ib_idx, :]
-            vals_ib = evaluate_unstructured(source_eval, pts_ib;
-                                            vars=[vname], out_of_bounds=:nan)
-            for (k, idx) in enumerate(ib_idx)
-                target.physical[idx, sv, 1] = vals_ib[k, sv]
+            if any_ib
+                ib_idx = findall(ib_mask)
+                pts_ib = src_pts[ib_idx, :]
+                vals_ib = evaluate_unstructured(source_eval, pts_ib;
+                                                vars=[vname], out_of_bounds=:nan)
+                for (k, idx) in enumerate(ib_idx)
+                    target.physical[idx, sv, 1] = vals_ib[k, sv]
+                end
+            end
+
+            if any(oob_mask)
+                _fill_oob!(target, source_eval, spectral_copy, sv, gp,
+                           pts, src_pts, oob_mask, boundary, out_of_bounds, is_3d)
+            end
+
+            if taper_width > 0 && boundary ∈ (:azimuthal_mean, :nearest)
+                _apply_taper!(target, source_eval, spectral_copy, sv, gp,
+                              pts, r_old_arr, taper_r_start, is_3d)
+            end
+
+            for d in 2:size(target.physical, 3)
+                target.physical[:, sv, d] .= NaN
             end
         end
-
-        if any(oob_mask)
-            _fill_oob!(target, source_eval, spectral_copy, sv, gp,
-                       pts, src_pts, oob_mask, boundary, out_of_bounds, is_3d)
-        end
-
-        if taper_width > 0 && boundary ∈ (:azimuthal_mean, :nearest)
-            _apply_taper!(target, source_eval, spectral_copy, sv, gp,
-                          pts, r_old_arr, taper_r_start, is_3d)
-        end
-
-        for d in 2:size(target.physical, 3)
-            target.physical[:, sv, d] .= NaN
-        end
+    finally
+        _release_eval_grid!(source_eval)
     end
 
     spectralTransform!(target)
@@ -720,11 +736,40 @@ function _relocate_core!(target::SpringsteelGrid, source::SpringsteelGrid,
     return target
 end
 
+# The evaluation grid: a fresh grid on the source's parameters holding a snapshot of its
+# spectral data, so that the source (which may also be the target) can be overwritten while
+# it is read, and the source's own splines are left alone.
+#
+# A patch that receives border data from a parent (an R3X child after update_interface! /
+# multiGridTransform!) carries its per-slot coupled-border `ahat` in the wavenumber registry,
+# keyed by `objectid(grid)`; `gridTransform!` and `_get_ahat_cache_rl`/`_rlz` restore it before
+# every solve on the reused radial splines. A fresh grid has no entry, so without a copy its
+# borders would be read as zero. The source's entry is copied (deep) under the evaluation
+# grid's id; the source's entry is never touched. `_release_eval_grid!` removes the copy and
+# the evaluation grid's ahat-cache entries, so neither outlives the relocation (an `objectid`
+# can be reused once the evaluation grid is collected). Uncoupled sources have no entry and
+# nothing is copied. Every caller releases the evaluation grid in a `finally`.
 function _make_eval_grid(source::SpringsteelGrid, spectral_copy::Matrix{Float64})
     eval_grid = createGrid(source.params)
     eval_grid.spectral .= spectral_copy
+    entry = get(_WN_AHAT_REGISTRY, objectid(source), nothing)
+    if entry !== nothing
+        _WN_AHAT_REGISTRY[objectid(eval_grid)] = deepcopy(entry)
+    end
     return eval_grid
 end
+
+function _release_eval_grid!(eval_grid::SpringsteelGrid)
+    _clear_wavenumber_ahat!(eval_grid)
+    id = objectid(eval_grid)
+    lock(_AHAT_CACHE_LOCK) do
+        for sv in values(eval_grid.params.vars)
+            delete!(_AHAT_CACHE, (id, sv))
+        end
+    end
+    return nothing
+end
+
 
 function _fill_oob!(target, source_eval, spectral_copy, sv, gp,
                     pts, src_pts, oob_mask, boundary, out_of_bounds, is_3d)
@@ -766,8 +811,12 @@ function _fill_oob_azimuthal_mean!(target, source_eval, spectral_copy, sv, gp,
                                     pts, oob_idx, is_3d)
     b_iDim = gp.b_iDim
 
+    # The k = 0 spline is reused for every vertical stripe: restore each stripe's
+    # coupled-border ahat from the registry before its solve (a no-op without one).
+    M = _wavenumber_ahat_matrix(source_eval, sv)
     sp0 = source_eval.ibasis.data[1, sv]
     sp0.b .= view(spectral_copy, 1:b_iDim, sv)
+    _load_slot_ahat!(sp0, M, 0)
     SAtransform!(sp0)
 
     if !is_3d
@@ -791,6 +840,7 @@ function _fill_oob_azimuthal_mean!(target, source_eval, spectral_copy, sv, gp,
                 r1_base = (z_b - 1) * b_iDim * (1 + kDim_wn * 2) + 1
                 r2_base = r1_base + b_iDim - 1
                 sp0.b .= view(spectral_copy, r1_base:r2_base, sv)
+                _load_slot_ahat!(sp0, M, (z_b - 1) * (1 + 2 * kDim_wn))
                 SAtransform!(sp0)
                 cheb_col.b[z_b] = CubicBSpline.SItransform(
                     sp0.params, sp0.a, r_eval, 0)
@@ -807,6 +857,7 @@ function _apply_taper!(target, source_eval, spectral_copy, sv, gp,
     taper_r_end = gp.iMax
 
     sp0 = source_eval.ibasis.data[1, sv]
+    M = _wavenumber_ahat_matrix(source_eval, sv)   # per-stripe border ahat, or nothing
 
     for i in 1:size(pts, 1)
         r_old = r_old_arr[i]
@@ -820,6 +871,7 @@ function _apply_taper!(target, source_eval, spectral_copy, sv, gp,
 
         if !is_3d
             sp0.b .= view(spectral_copy, 1:b_iDim, sv)
+            _load_slot_ahat!(sp0, M, 0)
             SAtransform!(sp0)
             azm_val = CubicBSpline.SItransform(sp0.params, sp0.a, r_eval, 0)
         else
@@ -830,6 +882,7 @@ function _apply_taper!(target, source_eval, spectral_copy, sv, gp,
                 r1_base = (z_b - 1) * b_iDim * (1 + kDim_wn * 2) + 1
                 r2_base = r1_base + b_iDim - 1
                 sp0.b .= view(spectral_copy, r1_base:r2_base, sv)
+                _load_slot_ahat!(sp0, M, (z_b - 1) * (1 + 2 * kDim_wn))
                 SAtransform!(sp0)
                 cheb_col.b[z_b] = CubicBSpline.SItransform(sp0.params, sp0.a, r_eval, 0)
             end
