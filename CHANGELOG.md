@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Wrong parent-to-child payload from the middle patch of a 3+ patch chain on the
+  Fourier-azimuth grids (RL, RLZ, RLR, SL, SLZ, SLR).** `compute_interface_payload!`
+  (and so `update_interface!` and `multiGridTransform!`) solved every wavenumber and
+  vertical level of the sending patch on the shared radial splines without restoring that
+  slot's coupled-border `ahat` from the registry, so a patch that is itself an R3X child
+  sent its own child border data solved with the `ahat` of whichever slot was solved last
+  (after `gridTransform!`, the last level and wavenumber). The kernels now restore the slot
+  before each solve, as `gridTransform` does. Measured on 8-cell patches with wavenumbers
+  0-3: the middle patch's payload was off by 3e-4 to 2e-3 of its magnitude (RL, RLZ, RLR,
+  SL, SLZ, SLR) and is now at rounding; the innermost patch's field moves by 2e-4 to 1.2e-3
+  relative (RL, RLZ, RLR, SLR). The outermost parent's payload
+  and every 2-patch single-sided chain are bitwise unchanged, as are the per-mode grids
+  (R, RR, RRR, RZ, RiRk).
+- **A child that receives R3X data on both sides (embedded nest, or the fine middle patch
+  of a coarse-fine-coarse chain) on those grids lost the first side's border trio in every
+  registry slot but the last.** `apply_interface_payload!` copied the shared spline's whole
+  `ahat` into each slot, so the second side's apply wrote the first side's trio of the last
+  slot into all of them. The apply now loads the slot before writing its trio (once the grid
+  has a registry entry; the first apply builds the registry exactly as before). Measured:
+  the fine middle patch's error against the exact field fell from 0.44 to 7.0e-4 (RL) and
+  from 1.03 to 4.0e-3 (RLR) relative. Single-sided children are bitwise unchanged.
+
 ## [1.4.0] - 2026-12-04
 
 ### Added

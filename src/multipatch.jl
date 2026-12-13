@@ -550,10 +550,16 @@ function _fill_payload_reused_2d!(border::Array{Float64,3},
 
     @inbounds for v in 1:nvars
         spec_col_off = (v - 1) * spec_stride
+        # The primary's own coupled borders (it is an R3X child itself when it is
+        # the middle of a chain): solve each slot with its registry ahat, as
+        # gridTransform does, not with whatever slot was solved last on the
+        # shared spline. `nothing` when the primary has no registry entry.
+        M = _wavenumber_ahat_matrix(primary, v)
 
         # k=0 → registry slot 0 → payload column 1
         spline_k0 = primary.ibasis.data[1, v]
         copyto!(spline_k0.b, 1, primary.spectral, spec_col_off + 1, b_iDim_p)
+        _load_slot_ahat!(spline_k0, M, 0)
         CubicBSpline.SAtransform!(spline_k0)
         _extract_primary_coeffs!(sx, spline_k0, meta.primary_node_indices)
         mul!(sb, meta.coupling_matrix, sx)
@@ -569,6 +575,7 @@ function _fill_payload_reused_2d!(border::Array{Float64,3},
             p1_r = (p - 1) * b_iDim_p + 1
             spline_real = _wn_spline(primary.ibasis, 2, v, k)
             copyto!(spline_real.b, 1, primary.spectral, spec_col_off + p1_r, b_iDim_p)
+            _load_slot_ahat!(spline_real, M, p)
             CubicBSpline.SAtransform!(spline_real)
             _extract_primary_coeffs!(sx, spline_real, meta.primary_node_indices)
             mul!(sb, meta.coupling_matrix, sx)
@@ -580,6 +587,7 @@ function _fill_payload_reused_2d!(border::Array{Float64,3},
             p1_i = p * b_iDim_p + 1
             spline_imag = _wn_spline(primary.ibasis, 3, v, k)
             copyto!(spline_imag.b, 1, primary.spectral, spec_col_off + p1_i, b_iDim_p)
+            _load_slot_ahat!(spline_imag, M, p + 1)
             CubicBSpline.SAtransform!(spline_imag)
             _extract_primary_coeffs!(sx, spline_imag, meta.primary_node_indices)
             mul!(sb, meta.coupling_matrix, sx)
@@ -604,17 +612,25 @@ function _fill_payload_reused_3d!(border::Array{Float64,3},
     slots_per_z = 1 + 2 * kDim_s
     kDim_p      = primary.params.iDim + primary.params.patchOffsetL
     spec_stride = size(primary.spectral, 1)
+    # The primary's OWN registry is laid out with its own wavenumber count
+    # (it was written as the secondary of its parent with kDim_s = kDim_p).
+    slots_per_z_p = 1 + 2 * kDim_p
 
     @inbounds for v in 1:nvars
         spec_col_off = (v - 1) * spec_stride
+        # Restore each slot's registry ahat before its solve (see the 2-D kernel):
+        # the shared splines otherwise carry the last level/wavenumber solved.
+        M = _wavenumber_ahat_matrix(primary, v)
         for z_b in 1:b_kDim
             base_p      = (z_b - 1) * b_iDim_p * (1 + kDim_p * 2)
             z_slot_base = (z_b - 1) * slots_per_z
+            z_slot_p    = (z_b - 1) * slots_per_z_p
 
             # k=0 → registry slot z_slot_base → payload column z_slot_base+1
             r1 = base_p + 1
             spline_k0 = primary.ibasis.data[1, v]
             copyto!(spline_k0.b, 1, primary.spectral, spec_col_off + r1, b_iDim_p)
+            _load_slot_ahat!(spline_k0, M, z_slot_p)
             CubicBSpline.SAtransform!(spline_k0)
             _extract_primary_coeffs!(sx, spline_k0, meta.primary_node_indices)
             mul!(sb, meta.coupling_matrix, sx)
@@ -631,6 +647,7 @@ function _fill_payload_reused_3d!(border::Array{Float64,3},
                 p1_r = r2 + 1 + p * b_iDim_p
                 spline_real = _wn_spline(primary.ibasis, 2, v, k)
                 copyto!(spline_real.b, 1, primary.spectral, spec_col_off + p1_r, b_iDim_p)
+                _load_slot_ahat!(spline_real, M, z_slot_p + 1 + p)
                 CubicBSpline.SAtransform!(spline_real)
                 _extract_primary_coeffs!(sx, spline_real, meta.primary_node_indices)
                 mul!(sb, meta.coupling_matrix, sx)
@@ -643,6 +660,7 @@ function _fill_payload_reused_3d!(border::Array{Float64,3},
                 p1_i = p1_r + b_iDim_p
                 spline_imag = _wn_spline(primary.ibasis, 3, v, k)
                 copyto!(spline_imag.b, 1, primary.spectral, spec_col_off + p1_i, b_iDim_p)
+                _load_slot_ahat!(spline_imag, M, z_slot_p + 2 + p)
                 CubicBSpline.SAtransform!(spline_imag)
                 _extract_primary_coeffs!(sx, spline_imag, meta.primary_node_indices)
                 mul!(sb, meta.coupling_matrix, sx)
@@ -663,6 +681,12 @@ end
 In-place variant of [`compute_interface_payload`](@ref).  Zeroes `payload.border`
 and writes coupled border coefficients from `primary` into it.  Used by
 `update_interface!(iface)` to keep the single-process path zero-alloc.
+
+On the reused-spline grids (RL, RLZ, RLR, SL, SLZ, SLR) the payload is solved from
+`primary.spectral` with each slot's registry `ahat` restored first (when `primary` is
+itself an R3X child), so it does not depend on what was last solved on the shared
+splines. The per-mode grids read each mode's own spline `.a`, as left by
+`gridTransform!`.
 """
 function compute_interface_payload!(payload::InterfacePayload,
                                     meta::PatchInterfaceMetadata,
@@ -711,6 +735,13 @@ end
 # Embedded both-sides interfaces rely on this so that a left-side write
 # followed by a right-side write deposits *both* sides' borders into the
 # registry's per-wavenumber `ahat` buffer.
+#
+# On the reused-spline grids one spline serves many registry slots, so the
+# spline's `ahat` is first loaded from the slot being written (once the grid
+# has a registry entry): the slot then keeps the OTHER side's trio. Without
+# the load, the second side's apply copied the first side's trio of the LAST
+# slot into every slot. On a grid's first apply (no entry yet) the spline is
+# used as is, so a single-side registry is built exactly as before.
 
 function _apply_payload_per_mode!(meta::PatchInterfaceMetadata,
                                   secondary::SpringsteelGrid,
@@ -734,7 +765,9 @@ function _apply_payload_reused_2d!(meta::PatchInterfaceMetadata,
     kDim_couple = meta.kDim_couple
     n_slots_reg = meta.n_slots                 # 2 + 2*kDim_s
     @inbounds for v in 1:nvars
+        M = _wavenumber_ahat_matrix(secondary, v)
         sec_spline_k0 = secondary.ibasis.data[1, v]
+        _load_slot_ahat!(sec_spline_k0, M, 0)
         _write_interface_ahat!(sec_spline_k0, view(payload.border, :, 1, v), side)
         _set_wavenumber_ahat!(secondary, v, 0, sec_spline_k0.ahat, n_slots_reg)
 
@@ -742,12 +775,14 @@ function _apply_payload_reused_2d!(meta::PatchInterfaceMetadata,
             p = k * 2
 
             sec_spline_real = secondary.ibasis.data[2, v]
+            _load_slot_ahat!(sec_spline_real, M, p)
             _write_interface_ahat!(sec_spline_real,
                                    view(payload.border, :, p + 1, v), side)
             _set_wavenumber_ahat!(secondary, v, p,
                                   sec_spline_real.ahat, n_slots_reg)
 
             sec_spline_imag = secondary.ibasis.data[3, v]
+            _load_slot_ahat!(sec_spline_imag, M, p + 1)
             _write_interface_ahat!(sec_spline_imag,
                                    view(payload.border, :, p + 2, v), side)
             _set_wavenumber_ahat!(secondary, v, p + 1,
@@ -768,10 +803,12 @@ function _apply_payload_reused_3d!(meta::PatchInterfaceMetadata,
     slots_per_z = 1 + 2 * kDim_s
     n_slots_reg = meta.n_slots                 # b_kDim * slots_per_z
     @inbounds for v in 1:nvars
+        M = _wavenumber_ahat_matrix(secondary, v)
         for z_b in 1:b_kDim
             z_slot_base = (z_b - 1) * slots_per_z
 
             sec_spline_k0 = secondary.ibasis.data[1, v]
+            _load_slot_ahat!(sec_spline_k0, M, z_slot_base)
             _write_interface_ahat!(sec_spline_k0,
                                    view(payload.border, :, z_slot_base + 1, v), side)
             _set_wavenumber_ahat!(secondary, v, z_slot_base + 0,
@@ -782,6 +819,7 @@ function _apply_payload_reused_3d!(meta::PatchInterfaceMetadata,
                 slot_real = z_slot_base + 1 + p
 
                 sec_spline_real = secondary.ibasis.data[2, v]
+                _load_slot_ahat!(sec_spline_real, M, slot_real)
                 _write_interface_ahat!(sec_spline_real,
                                        view(payload.border, :, slot_real + 1, v), side)
                 _set_wavenumber_ahat!(secondary, v, slot_real,
@@ -789,6 +827,7 @@ function _apply_payload_reused_3d!(meta::PatchInterfaceMetadata,
 
                 slot_imag = slot_real + 1
                 sec_spline_imag = secondary.ibasis.data[3, v]
+                _load_slot_ahat!(sec_spline_imag, M, slot_imag)
                 _write_interface_ahat!(sec_spline_imag,
                                        view(payload.border, :, slot_imag + 1, v), side)
                 _set_wavenumber_ahat!(secondary, v, slot_imag,
