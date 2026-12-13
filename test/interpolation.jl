@@ -3,6 +3,7 @@ using Springsteel
 using Springsteel.CubicBSpline
 using Springsteel.Fourier
 using Springsteel.Chebyshev
+using Random
 
 @testset "Interpolation" begin
 
@@ -2080,4 +2081,175 @@ using Springsteel.Chebyshev
 
     end  # "Cross-geometry interpolation"
 
+end
+
+# ── Per-point evaluation of the Fourier-azimuth grids (RL, RLZ, RLR and SL, SLZ, SLR) ──────
+#
+# evaluate_unstructured on these grids sums, at every point, the radial splines of every
+# wavenumber slot and vertical stripe (k-major), the azimuthal Fourier series, and the
+# vertical column. The values are pinned BITWISE to a direct evaluation written out here
+# from the definitions (scalar CubicBSpline.SItransform per slot, cos/sin of k λ, the
+# vertical transform of the column), on structured, shuffled, random and repeated-column
+# point sets with cell edges and domain boundaries, coupled and capped grids included.
+# The per-call allocation is bounded by a few arrays of the point count (the routines used
+# to allocate points × stripes × slots of scratch).
+@testset "Per-point evaluation of Fourier-azimuth grids" begin
+    R0 = CubicBSpline.R0
+    function fa_grid(geom; cap = 0, nc = 6, extra...)
+        kw = Dict{Symbol,Any}(:geometry => geom, :num_cells => nc, :vars => Dict("u" => 1, "v" => 2),
+            :BCL => Dict("default" => R0), :BCR => Dict("default" => R0))
+        geom[1] == 'S' ? (kw[:iMin] = 0.1; kw[:iMax] = 3.0) : (kw[:iMin] = 0.0; kw[:iMax] = 10.0)
+        cap > 0 && (kw[:max_ring_points] = cap)
+        if geom in ("RLR", "SLR")
+            kw[:kMin] = 0.0; kw[:kMax] = 2.0; kw[:num_cells_k] = 4
+            kw[:BCB] = Dict("default" => R0); kw[:BCT] = Dict("default" => R0)
+        elseif geom in ("RLZ", "SLZ")
+            kw[:kMin] = 0.0; kw[:kMax] = 2.0; kw[:kDim] = 8
+            kw[:BCB] = Dict("default" => Chebyshev.R0); kw[:BCT] = Dict("default" => Chebyshev.R0)
+        end
+        for (k, v) in extra; kw[k] = v; end
+        g = createGrid(SpringsteelGridParameters(; kw...))
+        pts = getGridpoints(g)
+        for i in axes(pts, 1), v in 1:2
+            r, λ = pts[i, 1], pts[i, 2]; z = size(pts, 2) == 3 ? pts[i, 3] : 0.0
+            x, y = r * cos(λ), r * sin(λ)
+            g.physical[i, v, 1] = exp(-((x - v)^2 + (y + 0.5)^2) / 8) * (1 + 0.3z + 0.1z^2) + 0.1y * v
+        end
+        spectralTransform!(g); gridTransform!(g)
+        return g
+    end
+    # the definition, one point at a time
+    function direct(g, P, sv)
+        gp = g.params
+        K = gp.iDim + gp.patchOffsetL
+        nk = 1 + 2K
+        is3d = size(P, 2) == 3
+        A = is3d ? Springsteel._get_ahat_cache_rlz(g, sv) : Springsteel._get_ahat_cache_rl(g, sv)
+        spp = g.ibasis.data[1, sv].params
+        col = is3d ? deepcopy(g.kbasis.data[sv]) : nothing
+        nstripe = is3d ? gp.b_kDim : 1
+        out = zeros(size(P, 1))
+        for n in axes(P, 1)
+            r, λ = P[n, 1], P[n, 2]
+            for zb in 1:nstripe
+                s(c) = CubicBSpline.SItransform(spp, view(A, :, (zb - 1) * nk + c), r, 0)
+                val = s(1)
+                for k in 1:K
+                    val += 2.0 * (s(2k) * cos(k * λ) - s(2k + 1) * sin(k * λ))
+                end
+                is3d ? (col.b[zb] = val) : (out[n] = val)
+            end
+            if col isa Chebyshev.Chebyshev1D
+                CAtransform!(col); out[n] = Springsteel._cheb_eval_single(col, P[n, 3])
+            elseif col !== nothing
+                SAtransform!(col); out[n] = CubicBSpline.SItransform(col.params, col.a, P[n, 3], 0)
+            end
+        end
+        return out
+    end
+    function pointsets(g, rng)
+        gp = g.params
+        is3d = size(getGridpoints(g), 2) == 3
+        a, b = gp.iMin, gp.iMax
+        zlo, zhi = is3d ? (gp.kMin, gp.kMax) : (0.0, 0.0)
+        gpts = getGridpoints(g)
+        sets = Any[gpts[randperm(rng, size(gpts, 1))[1:min(end, 600)], :]]
+        rnd = hcat(a .+ (b - a) .* rand(rng, 300), -π .+ 4π .* rand(rng, 300))
+        push!(sets, is3d ? hcat(rnd, zlo .+ (zhi - zlo) .* rand(rng, 300)) : rnd)
+        dr = (b - a) / gp.num_cells
+        rs = vcat([a + k * dr for k in 0:gp.num_cells], prevfloat(b), nextfloat(a))
+        zs = is3d ? [zlo, zhi, nextfloat(zlo), 0.5(zlo + zhi)] : [0.0]
+        e = [is3d ? [r, l, z] : [r, l] for r in rs for l in (0.0, -0.0, π, -π, 0.3) for z in zs]
+        push!(sets, permutedims(hcat(e...)))
+        if is3d     # repeated (r, λ) columns, interleaved, with scattered z
+            c = hcat(a .+ (b - a) .* rand(rng, 12), -π .+ 2π .* rand(rng, 12))
+            m = vcat([hcat(repeat(c[i:i, :], 9), zlo .+ (zhi - zlo) .* rand(rng, 9)) for i in 1:12]...)
+            push!(sets, m[randperm(rng, size(m, 1)), :])
+        end
+        return sets
+    end
+
+    rng = MersenneTwister(1213)
+    cases = Any[(g, fa_grid(g)) for g in ("RL", "RLZ", "RLR", "SL", "SLZ", "SLR")]
+    for geom in ("RL", "RLZ", "RLR")
+        push!(cases, ("$geom capped", fa_grid(geom; cap = 12)))
+        push!(cases, ("$geom ring_zeros", fa_grid(geom; wavenumber_cut = Dict("default" => :ring_zeros))))
+        mg = createMultiGrid(Dict{Symbol,Any}(:geometry => geom, :topology => :chain,
+            :boundaries => [0.0, 4.0, 6.0, 10.0], :cells => 4, :vars => Dict("u" => 1, "v" => 2),
+            :BCL => Dict("u" => NaturalBC(), "v" => NaturalBC()),
+            :BCR => Dict("u" => NaturalBC(), "v" => NaturalBC()),
+            (geom == "RL" ? () : (:kMin => 0.0, :kMax => 2.0))...,
+            (geom == "RLR" ? (:num_cells_k => 4,) : geom == "RLZ" ?
+                (:kDim => 8, :BCB => Dict("default" => Chebyshev.R0),
+                 :BCT => Dict("default" => Chebyshev.R0)) : ())...))
+        for p in mg.mpg.patches
+            pts = getGridpoints(p)
+            for i in axes(pts, 1), v in 1:2
+                p.physical[i, v, 1] = exp(-pts[i, 1] / 3) * (1 + 0.5cos(pts[i, 2]) + 0.3sin(2pts[i, 2])) * v
+            end
+        end
+        spectralTransform!(mg); multiGridTransform!(mg)
+        push!(cases, ("$geom coupled child", mg.mpg.patches[2]))
+    end
+
+    @testset "bitwise the direct evaluation: $name" for (name, g) in cases
+        name == "RLR coupled child" && @test Springsteel._has_wavenumber_ahat(g)
+        for P in pointsets(g, rng)
+            vals = evaluate_unstructured(g, P)
+            for (vname, sv) in g.params.vars
+                @test isequal(vals[:, sv], direct(g, P, sv))
+            end
+        end
+        # out of range: NaN, the in-range points unchanged
+        P = getGridpoints(g)[1:5, :]
+        Q = vcat(P, reshape([g.params.iMax + 1.0; 0.4; fill(g.params.kMin, size(P, 2) - 2)], 1, :))
+        vq = evaluate_unstructured(g, Q)
+        @test all(isnan, vq[end, :])
+        @test isequal(vq[1:5, :], evaluate_unstructured(g, P))
+    end
+
+    # evaluate_grid_points on RL (the collar primitive of radially nested RL models): value,
+    # ∂r, ∂²r, ∂λ, ∂²λ pinned bitwise to one scalar SItransform per slot and derivative order
+    @testset "evaluate_grid_points (RL) bitwise the direct evaluation: $name" for
+            (name, g) in filter(c -> startswith(c[1], "RL") && !startswith(c[1], "RLZ") &&
+                                     !startswith(c[1], "RLR"), cases)
+        gp = g.params
+        K = gp.iDim + gp.patchOffsetL
+        P = vcat(pointsets(g, rng)[2], pointsets(g, rng)[3])
+        km = [rand(rng, 0:K) for _ in 1:size(P, 1)]
+        for kmax in (nothing, km)
+            out = evaluate_grid_points(g, P; kmax = kmax)
+            ref = zeros(size(out))
+            for v in 1:length(gp.vars)
+                A = Springsteel._get_ahat_cache_rl(g, v)
+                spp = g.ibasis.data[1, v].params
+                for n in axes(P, 1)
+                    r, λ = P[n, 1], P[n, 2]
+                    s(c, d) = CubicBSpline.SItransform(spp, view(A, :, c), r, d)
+                    f, fr, frr, fl, fll = s(1, 0), s(1, 1), s(1, 2), 0.0, 0.0
+                    for k in 1:(kmax === nothing ? K : min(K, kmax[n]))
+                        ck = cos(k * λ); sk = sin(k * λ)
+                        aR0 = s(2k, 0); aI0 = s(2k + 1, 0)
+                        f   += 2.0 * (aR0 * ck - aI0 * sk)
+                        fr  += 2.0 * (s(2k, 1) * ck - s(2k + 1, 1) * sk)
+                        frr += 2.0 * (s(2k, 2) * ck - s(2k + 1, 2) * sk)
+                        fl  += 2.0 * k * (-aR0 * sk - aI0 * ck)
+                        fll -= 2.0 * k * k * (aR0 * ck - aI0 * sk)
+                    end
+                    ref[n, v, :] .= (f, fr, frr, fl, fll)
+                end
+            end
+            @test isequal(out, ref)
+        end
+    end
+
+    @testset "per-call allocation is a few arrays of the point count: $geom" for
+            geom in ("RL", "RLZ", "RLR")
+        P = getGridpoints(fa_grid(geom))
+        evaluate_unstructured(fa_grid(geom), P)                 # compile
+        g = fa_grid(geom; nc = 10)
+        Q = vcat(P, P)
+        bytes = @allocated evaluate_unstructured(g, Q)
+        @test bytes <= 40 * 8 * size(Q, 1) + 2^20
+    end
 end
