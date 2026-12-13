@@ -467,6 +467,28 @@ other geometry refuses a non-default value.
   a scalar's `|m| ≥ 2` zero value and slope add two axis constraints to the ring zeros in the
   first cell, which costs near-axis accuracy (measured: O(Δ²), 28× at `m = 2`).
 
+## Capped azimuthal rings (RL, RLZ, RLR only; opt-in)
+By default ring `i` (global index `i' = i + patchOffsetL`) has `N = 4 + 4i'` equally spaced
+azimuthal points starting at `λ = π (i' - 1)/N` and carries the wavenumbers `k ≤ N/4 - 1 = i'`
+(products of three carried fields are alias-free on the ring). A cap separates the ring point
+count from the ring index far from the axis:
+- `max_ring_points::Int64 = 0`: `0` (the default) is the rule above, bitwise. A positive value
+  `N_cap` (a multiple of 4, at least 8) gives ring `i'` `N = min(4 + 4i', N_cap)` points and
+  wavenumbers `k ≤ N/4 - 1`, so every ring inside the cap radius (`4 + 4i' ≤ N_cap`) is today's
+  ring and every ring beyond it carries `N_cap/4 - 1` wavenumbers. `max_wavenumber` truncates
+  further (`k ≤ min(N/4 - 1, max_wavenumber)` on every ring). The spectral array keeps its
+  shape: the wavenumbers no ring carries hold zeros.
+- `capped_ring_layout::Symbol = :cell_stagger`: where the first point of a capped ring sits
+  (ignored without a cap). Ring `i'_c = N_cap/4 - 1` is the first with `N_cap` points (an
+  ordinary ring). `:cell_stagger`: the rings of one radial spline cell (global cell
+  `(i' - 1) ÷ mubar`) share azimuths, consecutive cells are shifted by half a sector
+  `π/N_cap`, and the cell holding `i'_c` shares its azimuths. `:aligned`: every ring with
+  `N_cap` points shares the azimuths of ring `i'_c`. `:ring_stagger`: the present per-ring
+  half-sector advance continued at fixed `N`, `λ_1 = π (i' - 1)/N_cap`.
+The layouts are defined on the global ring index, so a radius split into patches or tiles
+(`patchOffsetL ≠ 0`) has the same points as the single patch; nested patches at different
+resolutions each apply the cap to their own global ring index.
+
 ## Tiling (distributed computing)
 - `spectralIndexL::Int64 = 1`: Left spectral index for tile
 - `spectralIndexR::Int64`: Right spectral index (*auto*)
@@ -647,6 +669,11 @@ Base.@kwdef struct SpringsteelGridParameters
     wavenumber_cut::Dict{String,Symbol} = Dict{String,Symbol}()
     BCL_wavenumber::Dict{String,Dict{Int,Any}} = Dict{String,Dict{Int,Any}}()
     axis_regularity::Dict{String,Symbol} = Dict{String,Symbol}()
+    # Capped azimuthal rings of the Fourier-azimuth cylinders RL, RLZ, RLR (see the docstring
+    # section "Capped azimuthal rings"). 0 = no cap = the present ring rule, bitwise; every
+    # other geometry refuses a nonzero cap at createGrid (`_validate_ring_cap`).
+    max_ring_points::int = 0
+    capped_ring_layout::Symbol = :cell_stagger
 end
 
 # Deprecated alias for SpringsteelGridParameters. Kept for one release

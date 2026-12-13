@@ -43,4 +43,5 @@ const TEST_GROUP = get(ENV, "TEST_GROUP", "all")
     TEST_GROUP in ("all", "axis")             && include("regular_grid_sine.jl")
     TEST_GROUP in ("all", "axis")             && include("ring_zeros.jl")
     TEST_GROUP in ("all", "axis")             && include("axis_bc.jl")
+    TEST_GROUP in ("all", "capped_rings")     && include("capped_rings.jl")
 end

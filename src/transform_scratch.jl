@@ -134,7 +134,7 @@ end
 function _build_scratch(grid::_RLZGrid)
     p = grid.params
     kDim_wn = p.iDim + p.patchOffsetL
-    max_lpoints = 4 + 4 * kDim_wn
+    max_lpoints = _cyl_max_ring_points(p)
     return _ScratchRLZ(
         zeros(Float64, p.iDim, 3),
         zeros(Float64, max_lpoints, p.b_kDim),

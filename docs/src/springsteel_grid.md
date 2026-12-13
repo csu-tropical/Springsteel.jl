@@ -86,6 +86,43 @@ reach the cells of an inhomogeneous right BC. Tiles and sub-grids carry the keys
 multipatch builders give them to the first patch only (the one whose left edge is the user's
 `BCL`). Checkpoints store B-vectors, which none of the keys change.
 
+### Capped azimuthal rings on the Fourier-azimuth cylinders (RL, RLZ, RLR)
+
+By default ring `i'` has `N = 4 + 4i'` equally spaced points, the first at `λ = π(i' - 1)/N`,
+and carries the wavenumbers `k ≤ N/4 - 1 = i'` (a product of three carried fields is
+alias-free on the ring). `max_ring_points` separates the point count from the ring index far
+from the axis; `capped_ring_layout` places the capped rings' points. Left at `0` the cap is
+bitwise today's grid.
+
+```julia
+gp = SpringsteelGridParameters(geometry = "RLR", iMin = 0.0, iMax = 150.0e3, num_cells = 60,
+    kMin = 0.0, kMax = 20.0e3, num_cells_k = 20, vars = Dict("u" => 1),
+    max_ring_points = 128,               # rings beyond i' = 31 keep 128 points, k ≤ 31
+    capped_ring_layout = :cell_stagger,  # the default when a cap is given
+    max_wavenumber = Dict("default" => 15))   # optional further truncation
+```
+
+- `max_ring_points = N_cap` (a multiple of 4, at least 8) gives ring `i'`
+  `N = min(4 + 4i', N_cap)` points and the wavenumbers `k ≤ N/4 - 1`; `max_wavenumber`
+  truncates further, `k ≤ min(N/4 - 1, max_wavenumber)`. Every ring inside the cap radius is
+  today's ring; the first ring with `N_cap` points, `i'_c = N_cap/4 - 1`, is an ordinary ring.
+- `capped_ring_layout` sets the first-point offset of the rings beyond `i'_c`:
+  `:cell_stagger` (default) — the rings of one radial spline cell (`(i' - 1) ÷ mubar`) share
+  azimuths, consecutive cells are shifted by half a sector `π/N_cap`, and the cell holding
+  `i'_c` shares its azimuths; `:aligned` — every ring with `N_cap` points sits on ring `i'_c`'s
+  azimuths; `:ring_stagger` — the present half-sector advance per ring, `λ_1 = π(i' - 1)/N_cap`.
+  Whatever the offset, the phase filter refers every ring's coefficients to `λ = 0`.
+- The spectral array keeps its shape (`b_iDim (1 + 2 kDim)` per vertical mode,
+  `kDim = iDim + patchOffsetL`); the wavenumbers above the cap hold zeros, and an inverse
+  transform never puts a wavenumber on a ring that does not carry it. The radial spline stage
+  still runs over every wavenumber block, so a cap reduces the physical points and the FFTs,
+  not the spline-stage cost.
+- The layouts are defined on the global ring index, so tiles and multipatch patches
+  (`patchOffsetL ≠ 0`) carry exactly the points of the single patch; `createMultiGrid` passes
+  `:max_ring_points` and `:capped_ring_layout` to every patch. `:ring_zeros` constrains the
+  wavenumbers some ring carries, as without a cap; the wavenumbers no ring carries take no
+  constraint.
+
 ## Geometry Types
 
 ```@docs
