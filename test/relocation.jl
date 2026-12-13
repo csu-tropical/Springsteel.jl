@@ -948,17 +948,13 @@
     end
     _relerr(a, b) = maximum(abs.(a .- b)) / maximum(abs, b)
 
-    # The per-point path evaluates every target point on its own (evaluate_unstructured,
-    # O(points × wavenumbers × vertical modes)), which on these offset patches (several
-    # hundred wavenumber slots) costs seconds to tens of seconds per pass; it is checked on
-    # one uncapped and one capped configuration per geometry (both child kinds), and the
-    # fast path, the repeat and the registry hygiene on all of them. The per-point path's
-    # registry hygiene after a throw is checked on an uncoupled grid (next testset).
+    # Every configuration checks the fast and the per-point paths, the repeat and the
+    # registry hygiene. The per-point path's hygiene after a throw is checked on an uncoupled
+    # grid (next testset).
     @testset "coupled child relocation: paths, taper, fill, repeat, registry ($geom, $kind, cap $cap)" for
             geom in ("RL", "RLZ", "RLR"), kind in (:cfc, :embedded), cap in (0, 112)
         REG = Springsteel._WN_AHAT_REGISTRY
         CACHE = Springsteel._AHAT_CACHE
-        per_point = (kind, cap) in ((:cfc, 0), (:embedded, 112))
         mg = _coupled_reloc_mg(geom, kind, cap)
         p = mg.mpg.patches[findfirst(Springsteel._has_wavenumber_ahat, mg.mpg.patches)]
         is3d = geom != "RL"
@@ -981,46 +977,43 @@
         @test Springsteel._wavenumber_ahat_matrix(ev, 1) == snapshot[1]
         @test Springsteel._wavenumber_ahat_matrix(ev, 1) !== REG[objectid(p)][1]   # a copy
         pts = getGridpoints(p)
-        if per_point
-            # per-point wavenumber-0 fill against the azimuthal mean of the coupled source
-            # (an exact trapezoid mean over 2K + 3 azimuths, at 16 points across the grid)
-            idx = unique(round.(Int, range(1, size(pts, 1); length = 16)))
-            tgt = createGrid(p.params)
-            try
-                Springsteel._fill_oob_azimuthal_mean!(tgt, ev, spectral_copy, 1, p.params,
-                                                      pts, idx, is3d)
-            finally
-                Springsteel._release_eval_grid!(ev)
-            end
-            nλ = 2 * (p.params.iDim + p.params.patchOffsetL) + 3
-            λs = [2π * (j - 1) / nλ for j in 1:nλ]
-            a0_err = 0.0
-            for i in idx
-                q = is3d ? hcat(fill(pts[i, 1], nλ), λs, fill(pts[i, 3], nλ)) :
-                           hcat(fill(pts[i, 1], nλ), λs)
-                a0 = sum(evaluate_unstructured(p, q; vars = ["u"])[:, 1]) / nλ
-                a0_err = max(a0_err, abs(tgt.physical[i, 1, 1] - a0))
-            end
-            @test a0_err / maximum(abs, ref) < 1e-12
-        else
+        # per-point wavenumber-0 fill against the azimuthal mean of the coupled source
+        # (an exact trapezoid mean over 2K + 3 azimuths, at 48 points across the grid)
+        idx = unique(round.(Int, range(1, size(pts, 1); length = 48)))
+        tgt = createGrid(p.params)
+        try
+            Springsteel._fill_oob_azimuthal_mean!(tgt, ev, spectral_copy, 1, p.params,
+                                                  pts, idx, is3d)
+        finally
             Springsteel._release_eval_grid!(ev)
         end
         @test !haskey(REG, objectid(ev))
-
-        if per_point
-            n_reg = length(REG); n_cache = length(CACHE)
-            # per-point path, zero shift, in place, with a taper (outer two cells blended
-            # with the wavenumber-0 part): equals the fast path, which equals one round trip
-            # away from the taper (relocate_grid! of the multigrid, below)
-            relocate_grid!(p, (0.0, 0.0); taper_width = 2)
-            fast_t = copy(p.physical[:, :, 1]); restore!()
-            Springsteel._relocate_core!(p, p, (0.0, 0.0); boundary = :azimuthal_mean,
-                                        out_of_bounds = :nan, taper_width = 2)
-            slow_t = copy(p.physical[:, :, 1]); restore!()
-            @test _relerr(fast_t, ref) > 1e-3          # the taper acts
-            @test _relerr(slow_t, fast_t) < 1e-12
-            @test length(REG) == n_reg && length(CACHE) == n_cache
+        nλ = 2 * (p.params.iDim + p.params.patchOffsetL) + 3
+        λs = [2π * (j - 1) / nλ for j in 1:nλ]
+        a0_err = 0.0
+        for i in idx
+            q = is3d ? hcat(fill(pts[i, 1], nλ), λs, fill(pts[i, 3], nλ)) :
+                       hcat(fill(pts[i, 1], nλ), λs)
+            a0 = sum(evaluate_unstructured(p, q; vars = ["u"])[:, 1]) / nλ
+            a0_err = max(a0_err, abs(tgt.physical[i, 1, 1] - a0))
         end
+        @test a0_err / maximum(abs, ref) < 1e-12
+
+        n_reg = length(REG); n_cache = length(CACHE)
+        # per-point path, zero shift, in place: one round trip
+        Springsteel._relocate_core!(p, p, (0.0, 0.0); boundary = :azimuthal_mean,
+                                    out_of_bounds = :nan)
+        @test _relerr(p.physical[:, :, 1], ref) < 1e-12
+        restore!()
+        # with a taper (outer two cells blended with the wavenumber-0 part): fast == per-point
+        relocate_grid!(p, (0.0, 0.0); taper_width = 2)
+        fast_t = copy(p.physical[:, :, 1]); restore!()
+        Springsteel._relocate_core!(p, p, (0.0, 0.0); boundary = :azimuthal_mean,
+                                    out_of_bounds = :nan, taper_width = 2)
+        slow_t = copy(p.physical[:, :, 1]); restore!()
+        @test _relerr(fast_t, ref) > 1e-3          # the taper acts
+        @test _relerr(slow_t, fast_t) < 1e-12
+        @test length(REG) == n_reg && length(CACHE) == n_cache
 
         # relocated twice (fast path, through the multigrid): the second reads the registry again
         n_reg = length(REG); n_cache = length(CACHE)
@@ -1028,8 +1021,9 @@
         ref2 = _roundtrip_keep!(p)
         relocate_grid!(mg, (0.0, 0.0))
         @test _relerr(p.physical[:, :, 1], ref2) < 1e-12
-        # a shifted relocation, every fast-path out-of-bounds option
-        for b in (:nearest, :azimuthal_mean, :nan)
+        # a shifted relocation, every out-of-bounds option (the per-point path for
+        # :bc_respecting)
+        for b in (:nearest, :azimuthal_mean, :bc_respecting, :nan)
             relocate_grid!(p, (0.4, -0.3); boundary = b, taper_width = 1)
         end
 
