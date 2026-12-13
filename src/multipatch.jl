@@ -1578,10 +1578,18 @@ spline axis has no sensible default domain it must be sized explicitly (see belo
 
 # Required keys
 - `:topology` — `:chain` or `:embedded`
-- `:geometry` — `"R"`, `"RL"`, `"RLZ"`, `"SL"`, `"SLZ"`, `"RR"`, `"RRR"`, `"RiRk"`
+- `:geometry` — `"R"`, `"RL"`, `"RLZ"`, `"RLR"`, `"SL"`, `"SLZ"`, `"RR"`, `"RRR"`, `"RiRk"`
 - `:cells` — `Int` (all equal) or `Vector{Int}` (per-patch)
 - `:vars` — variable map
 - `:BCL`, `:BCR` — outer i-BCs (per-variable Dict, required)
+
+# Optional keys (forwarded to `SpringsteelGridParameters`)
+- `:mubar` (default 3), `:l_q`, `:quadrature`, `:max_wavenumber`, `:fourier_filter`,
+  `:chebyshev_filter`, `:spline_filter`, `:positivity` — every patch
+- `:max_ring_points`, `:capped_ring_layout` — the azimuthal ring cap of the Fourier-azimuth
+  cylinders; every patch, each applying it to its own global ring index (`patchOffsetL`)
+- `:wavenumber_cut`, `:BCL_wavenumber`, `:axis_regularity` — the axis treatment of the
+  Fourier-azimuth cylinders; the first patch only (the one whose left edge carries `:BCL`)
 
 # Required for spline-j geometries (`"RR"`, `"RRR"`)
 - `:jMin`, `:jMax` and either `:num_cells_j` or `:jDim` — the shared spline j-axis

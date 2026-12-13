@@ -23,8 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   New test group `capped_rings`, including a bitwise check of the default grids, transforms and
   tiles against fingerprints recorded on the commit before the option.
 - **Relocation of RLR grids** (spline radius × Fourier azimuth × spline vertical):
-  `relocate_grid`, `relocate_grid!` and `grid_center` accept RLR grids, which used to throw
-  `ArgumentError`, with the RL/RLZ API unchanged: every boundary option (`:nan`,
+  `relocate_grid` and `relocate_grid!` accept RLR grids, which used to throw
+  `ArgumentError` (and `grid_center`, which had no RLR method), with the RL/RLZ API
+  unchanged: every boundary option (`:nan`,
   `:nearest`, `:azimuthal_mean` and `:bc_respecting` through the per-point path),
   `taper_width`, and multigrid `relocate_grid!` on RLR chains, including offset patches and
   an `embedded_in` outer grid (an RRR outer grid is read in `(x, y, z)`). The fast path is
