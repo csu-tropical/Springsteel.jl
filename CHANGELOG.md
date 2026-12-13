@@ -53,6 +53,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   B-coefficients, one banded vertical solve and one mish evaluation; 1.4 s for a 354,240-point
   grid, where RLZ takes 2.1 s at the same size.
 
+### Changed
+
+- **Faster per-point evaluation on the Fourier-azimuth grids, bitwise unchanged.**
+  `evaluate_unstructured` on RL, RLZ, RLR, SL, SLZ and SLR (and so the per-point
+  relocation path behind `:bc_respecting`, the out-of-bounds lookup of an embedded
+  multigrid, and `interpolate_to_grid` from these grids) computes a point's four radial
+  B-spline weights once and applies them to every wavenumber slot and vertical stripe
+  instead of calling `basis` again for each, and in 3-D evaluates points that share their
+  radius and azimuth (bit-for-bit, in any order) as one column: one Fourier sum and one
+  vertical transform per column, then the column at each point's height. The terms and
+  their order are those of the per-point evaluation, so every value is bitwise identical
+  (checked against the previous implementation on 1.04 million points: structured,
+  shuffled, random and repeated-column sets with cell edges, domain boundaries and
+  out-of-range points, coupled, capped and `:ring_zeros` grids, all six geometries). The
+  routines no longer allocate a points × stripes × slots scratch array (11 GB for 100,000
+  points on a 60 × 20-cell RLZ grid) nor keep it per grid. Measured on one thread, 60 radial
+  × 20 vertical cells, 100,000 points: RLR 37 s → 2.1 s scattered, 0.11 s in columns; RLZ
+  49 s → 3.9 s and 0.23 s; RL 1.0 s → 0.27 s. A per-point (`_relocate_core!`) relocation of
+  that RLR grid (4.0 million points), not feasible before, takes 3.8 s (RLZ 7.4 s).
+  `evaluate_grid_points` (the collar primitive of radially nested models) shares the radial
+  weights in the same way on RL and computes cos kλ, sin kλ once per column instead of once
+  per vertical stripe on RLR, also bitwise: a 2-ring × 400-point collar on a 60 × 20-cell
+  grid with 3 variables takes 53 → 10 ms (RL) and 172 → 58 ms (RLR, 60 heights).
+
 ### Fixed
 
 - **Behaviour correction: the fast relocation paths of RL and RLZ (`relocate_grid`,
