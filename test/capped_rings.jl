@@ -489,6 +489,54 @@ include(joinpath(@__DIR__, "fixtures", "make_ring_rule_fixtures.jl"))
         @test all(isfinite, rz.physical[:, :, 1])
     end
 
+    # Relocation (RL, RLZ and the RLR fast path) on capped grids, every layout. The cap falls
+    # inside the grid (ring 5 of 30), so rings of both kinds are relocated. A zero shift must be
+    # one transform round trip on the fast and the per-point (slow) paths; under a shift the
+    # two paths must agree (they differ only in the out-of-bounds fill radius, so the field is
+    # a Gaussian that is ~1e-7 at the outer boundary), and relocate_grid! must equal
+    # relocate_grid. Measured: zero shift 6.1e-14 fast and 2.2e-15 slow, fast vs slow under the
+    # shift 6.5e-8 (absolute, field ~1; the same on every layout).
+    @testset "relocation on capped rings: $geom, $layout" for
+            geom in ("RL", "RLZ", "RLR"), layout in (:cell_stagger, :aligned, :ring_stagger)
+        frel(x, y, z) = exp(-(x^2 + y^2) / 25.0) * (1.0 + 0.3x - 0.2y + 0.02x * y) * (1 + 0.3z)
+        kw = Dict{Symbol,Any}(:geometry => geom, :iMin => 0.0, :iMax => 20.0, :num_cells => 10,
+            :vars => Dict("a" => 1), :BCL => Dict("default" => R0), :BCR => Dict("default" => R0),
+            :max_ring_points => 24, :capped_ring_layout => layout)
+        if geom == "RLZ"
+            kw[:kMin] = 0.0; kw[:kMax] = 2.0; kw[:kDim] = 6
+            kw[:BCB] = Dict("default" => Chebyshev.R0); kw[:BCT] = Dict("default" => Chebyshev.R0)
+        elseif geom == "RLR"
+            kw[:kMin] = 0.0; kw[:kMax] = 2.0; kw[:num_cells_k] = 3
+            kw[:BCB] = Dict("default" => R0); kw[:BCT] = Dict("default" => R0)
+        end
+        g = createGrid(SpringsteelGridParameters(; kw...))
+        @test any(g.jbasis.data[r, 1].params.yDim == 24 for r in 1:g.params.iDim)
+        @test any(g.jbasis.data[r, 1].params.yDim < 24 for r in 1:g.params.iDim)
+        pts = getGridpoints(g)
+        for i in axes(pts, 1)
+            r, l = pts[i, 1], pts[i, 2]
+            g.physical[i, 1, 1] = frel(r * cos(l), r * sin(l), size(pts, 2) == 3 ? pts[i, 3] : 0.0)
+        end
+        spectralTransform!(g); gridTransform!(g)
+        ref = deepcopy(g); spectralTransform!(ref); gridTransform!(ref)
+
+        z_fast = relocate_grid(g, (0.0, 0.0))
+        @test maximum(abs.(z_fast.physical .- ref.physical)) < 1e-10
+        z_slow = createGrid(g.params)
+        Springsteel._relocate_core!(z_slow, g, (0.0, 0.0); boundary = :azimuthal_mean,
+                                    out_of_bounds = :nan)
+        @test maximum(abs.(z_slow.physical[:, :, 1] .- ref.physical[:, :, 1])) < 1e-10
+
+        sh = (1.3, -0.7)
+        fast = relocate_grid(g, sh)
+        slow = createGrid(g.params)
+        Springsteel._relocate_core!(slow, g, sh; boundary = :azimuthal_mean, out_of_bounds = :nan)
+        @test maximum(abs.(fast.physical[:, :, 1] .- slow.physical[:, :, 1])) < 1e-6
+        gi = deepcopy(g)
+        relocate_grid!(gi, sh)
+        @test gi.physical == fast.physical
+    end
+
     @testset "save_grid / load_grid round-trips the cap" begin
         g = createGrid(rl_gp(; max_ring_points = 16, capped_ring_layout = :ring_stagger))
         sample!(g, gpoly); spectralTransform!(g)
