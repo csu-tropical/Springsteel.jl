@@ -7,6 +7,146 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-13
+
+### Added
+
+- **Capped azimuthal rings on RL, RLZ, RLR: `SpringsteelGridParameters.max_ring_points` and
+  `capped_ring_layout`.** `max_ring_points = N_cap` (0, the default, is the present rule,
+  bitwise) gives ring `i'` `N = min(4 + 4i', N_cap)` points and `k ≤ N/4 - 1` wavenumbers, the
+  present dealiasing relation; `max_wavenumber` truncates further on every ring. Beyond the cap
+  the first-point offsets follow `capped_ring_layout`: `:cell_stagger` (default; one set of
+  azimuths per radial spline cell, half a sector between cells), `:aligned`, or `:ring_stagger`
+  (the present per-ring half-sector advance at fixed `N`). The ring point counts, offsets and
+  wavenumber limits are now read from each ring's `FourierParameters` everywhere (transforms,
+  tiles, tile sizing, the RLR k-filter, relocation, scratch sizing) instead of `4 + 4i'` and
+  `k ≤ i'`; the spectral layout is unchanged. Carried by tiles, `_update_gp`, sub-grids,
+  `save_grid`/`load_grid` and `createMultiGrid` (`:max_ring_points`, `:capped_ring_layout`).
+  New test group `capped_rings`, including a check of the default grids, transforms and tiles
+  against the outputs recorded on the commit before the option: on every platform the
+  default and its equivalent spellings (cap 0, a cap no ring reaches, every layout) are
+  bitwise equal to each other and the ring table, azimuths and gridpoints equal the
+  recording exactly; the transform outputs equal the recorded bits on the recording platform
+  and the recorded values elsewhere (to 1e-13 spectral, 1e-10 outputs; measured 2e-16 and
+  4e-13 across Julia 1.10–1.13 on aarch64 and x86_64).
+- **Relocation of RLR grids** (spline radius × Fourier azimuth × spline vertical):
+  `relocate_grid` and `relocate_grid!` accept RLR grids, which used to throw
+  `ArgumentError` (and `grid_center`, which had no RLR method), with the RL/RLZ API
+  unchanged: every boundary option (`:nan`,
+  `:nearest`, `:azimuthal_mean` and `:bc_respecting` through the per-point path),
+  `taper_width`, and multigrid `relocate_grid!` on RLR chains, including offset patches and
+  an `embedded_in` outer grid (an RRR outer grid is read in `(x, y, z)`). The fast path is
+  the RLZ one with a B-spline vertical: the Fourier sum of the source's radial splines gives
+  each shifted column's vertical B-coefficients, `SAtransform!` applies the vertical BCs and
+  `l_q` filter, and the column is read at the vertical mish points; ring point counts and
+  azimuths are read from the target's ring objects. All variables and all seven physical
+  slots are filled by the grid's own refit. Measured: a zero shift equals one transform round
+  trip in every slot to 1e-10 (also with `wavenumber_cut = :ring_zeros`, `axis_regularity`
+  and `max_wavenumber`); a separable field `f(x, y)·g(z)` relocates to the RL relocation of
+  `f` times `g` after one more vertical round trip, to 1e-12, for every boundary option,
+  with a taper, and on single and embedded chains; on a 20-cell grid shifted by
+  `(0.7, −0.4)` and `(−0.5, 0.9)`, fields odd in `y` and non-separable in `z` are within
+  3× the error of a direct fit of the exact shifted values in value, ∂r, ∂λ and ∂z, and the
+  fast path agrees with the per-point path to 1.3e-6. The per-point path's out-of-bounds
+  wavenumber-0 fill and taper now evaluate a B-spline vertical as well as a Chebyshev one
+  (bitwise unchanged on RLZ). Cost per horizontal point is one Fourier sum over the vertical
+  B-coefficients, one banded vertical solve and one mish evaluation; 1.4 s for a 354,240-point
+  grid, where RLZ takes 2.1 s at the same size.
+
+### Changed
+
+- **Faster per-point evaluation on the Fourier-azimuth grids, bitwise unchanged.**
+  `evaluate_unstructured` on RL, RLZ, RLR, SL, SLZ and SLR (and so the per-point
+  relocation path behind `:bc_respecting`, the out-of-bounds lookup of an embedded
+  multigrid, and `interpolate_to_grid` from these grids) computes a point's four radial
+  B-spline weights once and applies them to every wavenumber slot and vertical stripe
+  instead of calling `basis` again for each, and in 3-D evaluates points that share their
+  radius and azimuth (bit-for-bit, in any order) as one column: one Fourier sum and one
+  vertical transform per column, then the column at each point's height. The terms and
+  their order are those of the per-point evaluation, so every value is bitwise identical
+  (checked against the previous implementation on 1.04 million points: structured,
+  shuffled, random and repeated-column sets with cell edges, domain boundaries and
+  out-of-range points, coupled, capped and `:ring_zeros` grids, all six geometries). The
+  routines no longer allocate a points × stripes × slots scratch array (11 GB for 100,000
+  points on a 60 × 20-cell RLZ grid) nor keep it per grid. Measured on one thread, 60 radial
+  × 20 vertical cells, 100,000 points: RLR 37 s → 2.1 s scattered, 0.11 s in columns; RLZ
+  49 s → 3.9 s and 0.23 s; RL 1.0 s → 0.27 s. A per-point (`_relocate_core!`) relocation of
+  that RLR grid (4.0 million points), not feasible before, takes 3.8 s (RLZ 7.4 s).
+  `evaluate_grid_points` (the collar primitive of radially nested models) shares the radial
+  weights in the same way on RL and computes cos kλ, sin kλ once per column instead of once
+  per vertical stripe on RLR, also bitwise: a 2-ring × 400-point collar on a 60 × 20-cell
+  grid with 3 variables takes 53 → 10 ms (RL) and 172 → 58 ms (RLR, 60 heights).
+
+### Fixed
+
+- **Behaviour correction: the fast relocation paths of RL and RLZ (`relocate_grid`,
+  `relocate_grid!`, and the patches of a multigrid `relocate_grid!` that have no outer
+  environment) mirrored every odd-in-λ component of the source.** Their per-ring Fourier
+  synthesis added the half-complex sine slot, which holds minus the sine amplitude, so the
+  source was read at `(x, −y)` instead of `(x, y)`: the same sign error that 1.4.0 fixed in
+  `regularGridTransform`. Measured on a 10-cell RL grid of radius 10 holding
+  `1 + 0.3x − 0.2y + 0.02xy`: a zero-shift relocation erred by 5.1 (it now equals one transform
+  round trip of the grid to 1e-10), and a shift of `(0.7, −0.4)` by 3.4 against the shifted
+  analytic field. On a Gaussian-weighted version of that field the fast path now agrees with
+  the `evaluate_unstructured` path (the one `boundary = :bc_respecting` takes) to 1e-6, the
+  difference being their out-of-bounds fill radius. Fields even in `y` were unaffected,
+  which is why the axisymmetric and `x`-shift tests passed. Relocated asymmetric fields change
+  accordingly. The `:bc_respecting` path, the out-of-bounds lookup of an embedded multigrid's
+  outer patch, `evaluate_unstructured`, `evaluate_grid_points` and `regularGridTransform`
+  already used the right sign.
+- **The RLZ fast relocation path filled out-of-bounds points with 0 under `:azimuthal_mean`
+  and `:nearest`.** It evaluated the radial splines only at in-bounds points (whenever a ring
+  had any out-of-bounds point), so the fill read zeros where the RL path reads the source at
+  the clamped source radius: the wavenumber-0 value for `:azimuthal_mean`, the full sum for
+  `:nearest`. It now evaluates every point at its clamped radius unless the strategy is
+  `:nan`, and an RLZ relocation of a field linear in `z` equals the RL relocation of its
+  horizontal part at every level, for every boundary option and with a taper, to 9e-15
+  (it was off by 1.7 under `:azimuthal_mean` and 6.6 under `:nearest` on a 10-cell grid
+  shifted by `(3, −2)`).
+- **Wrong parent-to-child payload from the middle patch of a 3+ patch chain on the
+  Fourier-azimuth grids (RL, RLZ, RLR, SL, SLZ, SLR).** `compute_interface_payload!`
+  (and so `update_interface!` and `multiGridTransform!`) solved every wavenumber and
+  vertical level of the sending patch on the shared radial splines without restoring that
+  slot's coupled-border `ahat` from the registry, so a patch that is itself an R3X child
+  sent its own child border data solved with the `ahat` of whichever slot was solved last
+  (after `gridTransform!`, the last level and wavenumber). The kernels now restore the slot
+  before each solve, as `gridTransform` does. Measured on 8-cell patches with wavenumbers
+  0-3: the middle patch's payload was off by 3e-4 to 2e-3 of its magnitude (RL, RLZ, RLR,
+  SL, SLZ, SLR) and is now at rounding; the innermost patch's field moves by 2e-4 to 1.2e-3
+  relative (RL, RLZ, RLR, SLR). The outermost parent's payload
+  and every 2-patch single-sided chain are bitwise unchanged, as are the per-mode grids
+  (R, RR, RRR, RZ, RiRk).
+- **A child that receives R3X data on both sides (embedded nest, or the fine middle patch
+  of a coarse-fine-coarse chain) on those grids lost the first side's border trio in every
+  registry slot but the last.** `apply_interface_payload!` copied the shared spline's whole
+  `ahat` into each slot, so the second side's apply wrote the first side's trio of the last
+  slot into all of them. The apply now loads the slot before writing its trio (once the grid
+  has a registry entry; the first apply builds the registry exactly as before). Measured:
+  the fine middle patch's error against the exact field fell from 0.44 to 7.0e-4 (RL) and
+  from 1.03 to 4.0e-3 (RLR) relative. Single-sided children are bitwise unchanged.
+- **Relocating a patch that receives border data from a parent read its coupled borders as
+  zero (RL, RLZ, RLR; capped or not).** Every relocation path (`relocate_grid`,
+  `relocate_grid!` and the patches of a multigrid `relocate_grid!`; the fast paths, the
+  per-point path behind `:bc_respecting` and the outermost patch of an `embedded_in`
+  multigrid) reads the source through an evaluation grid, a fresh
+  `createGrid(source.params)` holding a snapshot of the spectral data. A fresh grid has no wavenumber-registry entry, so the per-slot `ahat` that an
+  R3X child holds after `update_interface!`/`multiGridTransform!` was not restored before the
+  radial solves and the child's borders were evaluated with `ahat = 0`. The evaluation grid
+  now carries a deep copy of the source's registry entry for the duration of the relocation,
+  removed afterwards together with the evaluation grid's ahat-cache entries (also when the
+  relocation throws); the source's entry is not touched. The per-point path's wavenumber-0
+  out-of-bounds fill and taper now restore each vertical stripe's k = 0 slot before their
+  solve as well. Measured: a zero-shift `relocate_grid!` of a coupled multigrid (3-patch
+  chain, coarse-fine-coarse and embedded; RL, RLZ, RLR; capped and uncapped) erred by
+  3.0e-2 to 5.3e-2 of the field on every registry-carrying child and now equals one
+  transform round trip of each patch to 1.4e-15; the fast and per-point paths agree with a
+  taper, and the per-point wavenumber-0 fill equals the azimuthal mean of the coupled
+  source. Uncoupled grids (no registry entry) are bitwise unchanged. Relocated coupled
+  children change accordingly. Not fixed: the non-mutating `relocate_grid` of a child
+  returns a fresh grid with no registry entry, whose own refit applies the R3X BCs without
+  the parent's border data (0.5 to 1.0 relative at zero shift; recorded as `@test_broken`);
+  relocate the child in place or the whole multigrid.
+
 ## [1.4.0] - 2026-12-04
 
 ### Added
@@ -774,7 +914,8 @@ mixed CubicBSpline / Fourier / Chebyshev bases, the solver framework, grid-to-gr
 interpolation, spectral filtering, multi-patch grid connections, basis-template
 caching, and grid relocation. See the Git tag history for releases prior to 1.1.0.
 
-[Unreleased]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.2.0...v1.3.0

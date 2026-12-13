@@ -550,10 +550,16 @@ function _fill_payload_reused_2d!(border::Array{Float64,3},
 
     @inbounds for v in 1:nvars
         spec_col_off = (v - 1) * spec_stride
+        # The primary's own coupled borders (it is an R3X child itself when it is
+        # the middle of a chain): solve each slot with its registry ahat, as
+        # gridTransform does, not with whatever slot was solved last on the
+        # shared spline. `nothing` when the primary has no registry entry.
+        M = _wavenumber_ahat_matrix(primary, v)
 
         # k=0 → registry slot 0 → payload column 1
         spline_k0 = primary.ibasis.data[1, v]
         copyto!(spline_k0.b, 1, primary.spectral, spec_col_off + 1, b_iDim_p)
+        _load_slot_ahat!(spline_k0, M, 0)
         CubicBSpline.SAtransform!(spline_k0)
         _extract_primary_coeffs!(sx, spline_k0, meta.primary_node_indices)
         mul!(sb, meta.coupling_matrix, sx)
@@ -569,6 +575,7 @@ function _fill_payload_reused_2d!(border::Array{Float64,3},
             p1_r = (p - 1) * b_iDim_p + 1
             spline_real = _wn_spline(primary.ibasis, 2, v, k)
             copyto!(spline_real.b, 1, primary.spectral, spec_col_off + p1_r, b_iDim_p)
+            _load_slot_ahat!(spline_real, M, p)
             CubicBSpline.SAtransform!(spline_real)
             _extract_primary_coeffs!(sx, spline_real, meta.primary_node_indices)
             mul!(sb, meta.coupling_matrix, sx)
@@ -580,6 +587,7 @@ function _fill_payload_reused_2d!(border::Array{Float64,3},
             p1_i = p * b_iDim_p + 1
             spline_imag = _wn_spline(primary.ibasis, 3, v, k)
             copyto!(spline_imag.b, 1, primary.spectral, spec_col_off + p1_i, b_iDim_p)
+            _load_slot_ahat!(spline_imag, M, p + 1)
             CubicBSpline.SAtransform!(spline_imag)
             _extract_primary_coeffs!(sx, spline_imag, meta.primary_node_indices)
             mul!(sb, meta.coupling_matrix, sx)
@@ -604,17 +612,25 @@ function _fill_payload_reused_3d!(border::Array{Float64,3},
     slots_per_z = 1 + 2 * kDim_s
     kDim_p      = primary.params.iDim + primary.params.patchOffsetL
     spec_stride = size(primary.spectral, 1)
+    # The primary's OWN registry is laid out with its own wavenumber count
+    # (it was written as the secondary of its parent with kDim_s = kDim_p).
+    slots_per_z_p = 1 + 2 * kDim_p
 
     @inbounds for v in 1:nvars
         spec_col_off = (v - 1) * spec_stride
+        # Restore each slot's registry ahat before its solve (see the 2-D kernel):
+        # the shared splines otherwise carry the last level/wavenumber solved.
+        M = _wavenumber_ahat_matrix(primary, v)
         for z_b in 1:b_kDim
             base_p      = (z_b - 1) * b_iDim_p * (1 + kDim_p * 2)
             z_slot_base = (z_b - 1) * slots_per_z
+            z_slot_p    = (z_b - 1) * slots_per_z_p
 
             # k=0 → registry slot z_slot_base → payload column z_slot_base+1
             r1 = base_p + 1
             spline_k0 = primary.ibasis.data[1, v]
             copyto!(spline_k0.b, 1, primary.spectral, spec_col_off + r1, b_iDim_p)
+            _load_slot_ahat!(spline_k0, M, z_slot_p)
             CubicBSpline.SAtransform!(spline_k0)
             _extract_primary_coeffs!(sx, spline_k0, meta.primary_node_indices)
             mul!(sb, meta.coupling_matrix, sx)
@@ -631,6 +647,7 @@ function _fill_payload_reused_3d!(border::Array{Float64,3},
                 p1_r = r2 + 1 + p * b_iDim_p
                 spline_real = _wn_spline(primary.ibasis, 2, v, k)
                 copyto!(spline_real.b, 1, primary.spectral, spec_col_off + p1_r, b_iDim_p)
+                _load_slot_ahat!(spline_real, M, z_slot_p + 1 + p)
                 CubicBSpline.SAtransform!(spline_real)
                 _extract_primary_coeffs!(sx, spline_real, meta.primary_node_indices)
                 mul!(sb, meta.coupling_matrix, sx)
@@ -643,6 +660,7 @@ function _fill_payload_reused_3d!(border::Array{Float64,3},
                 p1_i = p1_r + b_iDim_p
                 spline_imag = _wn_spline(primary.ibasis, 3, v, k)
                 copyto!(spline_imag.b, 1, primary.spectral, spec_col_off + p1_i, b_iDim_p)
+                _load_slot_ahat!(spline_imag, M, z_slot_p + 2 + p)
                 CubicBSpline.SAtransform!(spline_imag)
                 _extract_primary_coeffs!(sx, spline_imag, meta.primary_node_indices)
                 mul!(sb, meta.coupling_matrix, sx)
@@ -663,6 +681,12 @@ end
 In-place variant of [`compute_interface_payload`](@ref).  Zeroes `payload.border`
 and writes coupled border coefficients from `primary` into it.  Used by
 `update_interface!(iface)` to keep the single-process path zero-alloc.
+
+On the reused-spline grids (RL, RLZ, RLR, SL, SLZ, SLR) the payload is solved from
+`primary.spectral` with each slot's registry `ahat` restored first (when `primary` is
+itself an R3X child), so it does not depend on what was last solved on the shared
+splines. The per-mode grids read each mode's own spline `.a`, as left by
+`gridTransform!`.
 """
 function compute_interface_payload!(payload::InterfacePayload,
                                     meta::PatchInterfaceMetadata,
@@ -711,6 +735,13 @@ end
 # Embedded both-sides interfaces rely on this so that a left-side write
 # followed by a right-side write deposits *both* sides' borders into the
 # registry's per-wavenumber `ahat` buffer.
+#
+# On the reused-spline grids one spline serves many registry slots, so the
+# spline's `ahat` is first loaded from the slot being written (once the grid
+# has a registry entry): the slot then keeps the OTHER side's trio. Without
+# the load, the second side's apply copied the first side's trio of the LAST
+# slot into every slot. On a grid's first apply (no entry yet) the spline is
+# used as is, so a single-side registry is built exactly as before.
 
 function _apply_payload_per_mode!(meta::PatchInterfaceMetadata,
                                   secondary::SpringsteelGrid,
@@ -734,7 +765,9 @@ function _apply_payload_reused_2d!(meta::PatchInterfaceMetadata,
     kDim_couple = meta.kDim_couple
     n_slots_reg = meta.n_slots                 # 2 + 2*kDim_s
     @inbounds for v in 1:nvars
+        M = _wavenumber_ahat_matrix(secondary, v)
         sec_spline_k0 = secondary.ibasis.data[1, v]
+        _load_slot_ahat!(sec_spline_k0, M, 0)
         _write_interface_ahat!(sec_spline_k0, view(payload.border, :, 1, v), side)
         _set_wavenumber_ahat!(secondary, v, 0, sec_spline_k0.ahat, n_slots_reg)
 
@@ -742,12 +775,14 @@ function _apply_payload_reused_2d!(meta::PatchInterfaceMetadata,
             p = k * 2
 
             sec_spline_real = secondary.ibasis.data[2, v]
+            _load_slot_ahat!(sec_spline_real, M, p)
             _write_interface_ahat!(sec_spline_real,
                                    view(payload.border, :, p + 1, v), side)
             _set_wavenumber_ahat!(secondary, v, p,
                                   sec_spline_real.ahat, n_slots_reg)
 
             sec_spline_imag = secondary.ibasis.data[3, v]
+            _load_slot_ahat!(sec_spline_imag, M, p + 1)
             _write_interface_ahat!(sec_spline_imag,
                                    view(payload.border, :, p + 2, v), side)
             _set_wavenumber_ahat!(secondary, v, p + 1,
@@ -768,10 +803,12 @@ function _apply_payload_reused_3d!(meta::PatchInterfaceMetadata,
     slots_per_z = 1 + 2 * kDim_s
     n_slots_reg = meta.n_slots                 # b_kDim * slots_per_z
     @inbounds for v in 1:nvars
+        M = _wavenumber_ahat_matrix(secondary, v)
         for z_b in 1:b_kDim
             z_slot_base = (z_b - 1) * slots_per_z
 
             sec_spline_k0 = secondary.ibasis.data[1, v]
+            _load_slot_ahat!(sec_spline_k0, M, z_slot_base)
             _write_interface_ahat!(sec_spline_k0,
                                    view(payload.border, :, z_slot_base + 1, v), side)
             _set_wavenumber_ahat!(secondary, v, z_slot_base + 0,
@@ -782,6 +819,7 @@ function _apply_payload_reused_3d!(meta::PatchInterfaceMetadata,
                 slot_real = z_slot_base + 1 + p
 
                 sec_spline_real = secondary.ibasis.data[2, v]
+                _load_slot_ahat!(sec_spline_real, M, slot_real)
                 _write_interface_ahat!(sec_spline_real,
                                        view(payload.border, :, slot_real + 1, v), side)
                 _set_wavenumber_ahat!(secondary, v, slot_real,
@@ -789,6 +827,7 @@ function _apply_payload_reused_3d!(meta::PatchInterfaceMetadata,
 
                 slot_imag = slot_real + 1
                 sec_spline_imag = secondary.ibasis.data[3, v]
+                _load_slot_ahat!(sec_spline_imag, M, slot_imag)
                 _write_interface_ahat!(sec_spline_imag,
                                        view(payload.border, :, slot_imag + 1, v), side)
                 _set_wavenumber_ahat!(secondary, v, slot_imag,
@@ -1402,6 +1441,7 @@ function _create_chain(config::Dict{Symbol, Any})
             gp_kwargs[:patchOffsetL] = offsets[k]
         end
         k == 1 && _fill_axis_wavenumber_kwargs!(gp_kwargs, config)
+        _fill_ring_cap_kwargs!(gp_kwargs, config)
         _fill_shared_axis_kwargs!(gp_kwargs, config, geometry, vars)
         gp = SpringsteelGridParameters(; gp_kwargs...)
         push!(grids, createGrid(gp))
@@ -1419,6 +1459,14 @@ function _fill_axis_wavenumber_kwargs!(gp_kwargs::Dict{Symbol,Any}, config::Dict
     for key in (:wavenumber_cut, :BCL_wavenumber, :axis_regularity)
         haskey(config, key) && (gp_kwargs[key] = config[key])
     end
+    return gp_kwargs
+end
+
+# The ring cap (`max_ring_points`, `capped_ring_layout`) is a property of the whole radius: every
+# patch gets it, and each applies it to its own global ring index (patchOffsetL).
+function _fill_ring_cap_kwargs!(gp_kwargs::Dict{Symbol,Any}, config::Dict{Symbol,Any})
+    haskey(config, :max_ring_points) && (gp_kwargs[:max_ring_points] = Int(config[:max_ring_points]))
+    haskey(config, :capped_ring_layout) && (gp_kwargs[:capped_ring_layout] = Symbol(config[:capped_ring_layout]))
     return gp_kwargs
 end
 
@@ -1504,6 +1552,7 @@ function _create_embedded(config::Dict{Symbol, Any})
             gp_kwargs[:patchOffsetL] = offsets[k]
         end
         k == 1 && _fill_axis_wavenumber_kwargs!(gp_kwargs, config)
+        _fill_ring_cap_kwargs!(gp_kwargs, config)
         _fill_shared_axis_kwargs!(gp_kwargs, config, geometry, vars)
         gp = SpringsteelGridParameters(; gp_kwargs...)
         push!(grids, createGrid(gp))
@@ -1529,10 +1578,18 @@ spline axis has no sensible default domain it must be sized explicitly (see belo
 
 # Required keys
 - `:topology` — `:chain` or `:embedded`
-- `:geometry` — `"R"`, `"RL"`, `"RLZ"`, `"SL"`, `"SLZ"`, `"RR"`, `"RRR"`, `"RiRk"`
+- `:geometry` — `"R"`, `"RL"`, `"RLZ"`, `"RLR"`, `"SL"`, `"SLZ"`, `"RR"`, `"RRR"`, `"RiRk"`
 - `:cells` — `Int` (all equal) or `Vector{Int}` (per-patch)
 - `:vars` — variable map
 - `:BCL`, `:BCR` — outer i-BCs (per-variable Dict, required)
+
+# Optional keys (forwarded to `SpringsteelGridParameters`)
+- `:mubar` (default 3), `:l_q`, `:quadrature`, `:max_wavenumber`, `:fourier_filter`,
+  `:chebyshev_filter`, `:spline_filter`, `:positivity` — every patch
+- `:max_ring_points`, `:capped_ring_layout` — the azimuthal ring cap of the Fourier-azimuth
+  cylinders; every patch, each applying it to its own global ring index (`patchOffsetL`)
+- `:wavenumber_cut`, `:BCL_wavenumber`, `:axis_regularity` — the axis treatment of the
+  Fourier-azimuth cylinders; the first patch only (the one whose left edge carries `:BCL`)
 
 # Required for spline-j geometries (`"RR"`, `"RRR"`)
 - `:jMin`, `:jMax` and either `:num_cells_j` or `:jDim` — the shared spline j-axis
@@ -1814,28 +1871,22 @@ function evaluate_grid_points(grid::_RLGrid, pts::AbstractMatrix{Float64};
     end
 
     out = zeros(Float64, npts, nvars, 5)
-    ak0 = Matrix{Float64}(undef, npts, n_kslots)   # radial value
-    ak1 = Matrix{Float64}(undef, npts, n_kslots)   # ∂r
-    ak2 = Matrix{Float64}(undef, npts, n_kslots)   # ∂²r
-    r_view = view(pts, :, 1)
 
     for v in 1:nvars
         a_cache = _get_ahat_cache_rl(grid, v)
-        sp0 = grid.ibasis.data[1, v]
-        for slot in 1:n_kslots
-            a_slice = view(a_cache, :, slot)
-            CubicBSpline.SItransform(sp0.params, a_slice, r_view,
-                                     view(ak0, :, slot), 0)
-            CubicBSpline.SItransform(sp0.params, a_slice, r_view,
-                                     view(ak1, :, slot), 1)
-            CubicBSpline.SItransform(sp0.params, a_slice, r_view,
-                                     view(ak2, :, slot), 2)
-        end
+        spp = grid.ibasis.data[1, v].params
         @inbounds for n in 1:npts
+            # The radial B-spline weights (value, ∂r, ∂²r) depend on the radius only:
+            # computed once per point and applied to every slot, the same terms in the same
+            # order as one scalar SItransform per slot (bitwise).
+            r = pts[n, 1]
+            W0 = _si_weights(spp, r, 0)
+            W1 = _si_weights(spp, r, 1)
+            W2 = _si_weights(spp, r, 2)
             λ = pts[n, 2]
-            f   = ak0[n, 1]
-            fr  = ak1[n, 1]
-            frr = ak2[n, 1]
+            f   = _si_apply(a_cache, 1, W0)
+            fr  = _si_apply(a_cache, 1, W1)
+            frr = _si_apply(a_cache, 1, W2)
             fl  = 0.0
             fll = 0.0
             # FFTW halfcomplex convention: the "imag" slot holds the NEGATIVE
@@ -1845,10 +1896,10 @@ function evaluate_grid_points(grid::_RLGrid, pts::AbstractMatrix{Float64};
             for k in 1:kn
                 ck = cos(k * λ)
                 sk = sin(k * λ)
-                aR0 = ak0[n, 2k]; aI0 = ak0[n, 2k + 1]
+                aR0 = _si_apply(a_cache, 2k, W0); aI0 = _si_apply(a_cache, 2k + 1, W0)
                 f   += 2.0 * (aR0 * ck - aI0 * sk)
-                fr  += 2.0 * (ak1[n, 2k] * ck - ak1[n, 2k + 1] * sk)
-                frr += 2.0 * (ak2[n, 2k] * ck - ak2[n, 2k + 1] * sk)
+                fr  += 2.0 * (_si_apply(a_cache, 2k, W1) * ck - _si_apply(a_cache, 2k + 1, W1) * sk)
+                frr += 2.0 * (_si_apply(a_cache, 2k, W2) * ck - _si_apply(a_cache, 2k + 1, W2) * sk)
                 fl  += 2.0 * k * (-aR0 * sk - aI0 * ck)
                 fll -= 2.0 * k * k * (aR0 * ck - aI0 * sk)
             end
@@ -1919,6 +1970,8 @@ function evaluate_grid_points(grid::_RLRGrid, pts::AbstractMatrix{Float64},
     rk1 = Array{Float64,3}(undef, nur, n_kslots, b_kDim)   # ∂r
     rk2 = Array{Float64,3}(undef, nur, n_kslots, b_kDim)   # ∂²r
     B = Matrix{Float64}(undef, b_kDim, 5)                  # f, ∂r, ∂²r, ∂λ, ∂²λ
+    cs = Vector{Float64}(undef, kDim_wn)                   # cos kλ, sin kλ of a column
+    sn = Vector{Float64}(undef, kDim_wn)
     nA = b_kDim + 2                                        # cubic B-spline a size
     A = Matrix{Float64}(undef, 0, 5)                       # sized after kspl below
 
@@ -1946,6 +1999,11 @@ function evaluate_grid_points(grid::_RLRGrid, pts::AbstractMatrix{Float64},
             λ = pts[n, 2]
             u = col_ur[n]
             kn = kmax === nothing ? kDim_wn : min(kDim_wn, kmax[n])
+            # cos kλ, sin kλ once per column, not once per vertical stripe (same values)
+            for k in 1:kn
+                cs[k] = cos(k * λ)
+                sn[k] = sin(k * λ)
+            end
             for z_b in 1:b_kDim
                 f   = rk0[u, 1, z_b]
                 fr  = rk1[u, 1, z_b]
@@ -1955,8 +2013,8 @@ function evaluate_grid_points(grid::_RLRGrid, pts::AbstractMatrix{Float64},
                 # FFTW halfcomplex convention: the "imag" slot holds the
                 # NEGATIVE sine sum (see evaluate_grid_points(::_RLGrid)).
                 for k in 1:kn
-                    ck = cos(k * λ)
-                    sk = sin(k * λ)
+                    ck = cs[k]
+                    sk = sn[k]
                     aR0 = rk0[u, 2k, z_b]; aI0 = rk0[u, 2k + 1, z_b]
                     f   += 2.0 * (aR0 * ck - aI0 * sk)
                     fr  += 2.0 * (rk1[u, 2k, z_b] * ck - rk1[u, 2k + 1, z_b] * sk)

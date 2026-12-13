@@ -124,7 +124,7 @@ gridTransform!(grid)
 - **[Solver Framework](solver.md)** — operator algebra DSL, `solve` / `solve!`, backends, block systems
 - **[Multi-Patch Grids](multipatch.md)** — chained and embedded B-spline patches with R3X coupling
 - **[Interpolation](interpolation.md)** — data import, same-geometry and cross-geometry interpolation
-- **[Grid Relocation](relocation.md)** — RL/RLZ coordinate-shift for vortex-tracking workflows
+- **[Grid Relocation](relocation.md)** — RL/RLZ/RLR coordinate-shift for vortex-tracking workflows
 - **[Spectral Filtering](filtering.md)** — wavenumber-domain filters for Fourier and Chebyshev bases
 
 ### Basis modules

@@ -61,6 +61,33 @@ function _set_wavenumber_ahat!(grid::SpringsteelGrid, v::Int, slot::Int,
 end
 
 """
+    _wavenumber_ahat_matrix(grid, v) -> Union{Matrix{Float64}, Nothing}
+
+The registry matrix of variable `v` of `grid` (one column per slot), or `nothing` when the
+grid has none. The payload kernels look it up once per variable.
+"""
+@inline function _wavenumber_ahat_matrix(grid::SpringsteelGrid, v::Int)
+    buf = get(_WN_AHAT_REGISTRY, objectid(grid), nothing)
+    buf === nothing && return nothing
+    return get(buf, v, nothing)
+end
+
+"""
+    _load_slot_ahat!(spline, M, slot)
+
+Copy registry column `slot` (0-based) of `M` into `spline.ahat`: the restore that
+`gridTransform` performs before every solve on a reused spline. A no-op when `M` is
+`nothing` (the grid has no registry entry, so the spline's own `ahat` is the grid's, as in
+`gridTransform`).
+"""
+@inline function _load_slot_ahat!(spline::CubicBSpline.Spline1D, M::Matrix{Float64}, slot::Int)
+    n = length(spline.ahat)
+    copyto!(spline.ahat, 1, M, slot * n + 1, n)
+    return spline
+end
+@inline _load_slot_ahat!(spline::CubicBSpline.Spline1D, ::Nothing, ::Int) = spline
+
+"""
     _clear_wavenumber_ahat!(grid)
 
 Remove per-wavenumber ahat data for this grid from the registry.

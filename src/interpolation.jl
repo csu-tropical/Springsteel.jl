@@ -1827,11 +1827,10 @@ end
 # to the computed values. Same shape as `_interpolate_2d_ij!` and the RL/RLZ
 # unstructured helpers.
 #
-# These use per-CALL buffers (not the objectid-keyed `_AHAT_CACHE` /
-# `_INTERP_SCRATCH_*` registries that RL/RLZ share with `relocation.jl`): an
-# unstructured eval is typically a one-off on a fresh grid, where a cross-call
-# registry keyed by grid would grow unbounded. The asymmetry is intentional; see
-# `agent_files/unstructured_eval_unification_assessment.md`.
+# These use per-CALL buffers (not the objectid-keyed `_AHAT_CACHE` registry that
+# RL/RLZ/RLR share with `relocation.jl`): an unstructured eval is typically a one-off
+# on a fresh grid, where a cross-call registry keyed by grid would grow unbounded. The
+# Fourier-azimuth routines below also allocate per call.
 
 """Evaluate 2D (i,j) Cartesian grid at unstructured points. Spectral layout: j-major."""
 function _eval_unstructured_2d_ij(source::SpringsteelGrid, pts::AbstractMatrix{Float64}, sv::Int)
@@ -1931,17 +1930,6 @@ function _eval_unstructured_3d_ijk(source::SpringsteelGrid, pts::AbstractMatrix{
     return result
 end
 
-# ── Unstructured evaluation: Spline+Fourier grids (RL, SL) ───────────────
-
-"""
-Evaluate 2D Spline+Fourier grid (RL or SL) at unstructured points.
-Uses batched per-wavenumber spline evaluation for performance.
-
-RL/SL spectral layout: wavenumber-interleaved (flat), p = k*2 (see TRAP-1).
-- k=0: spectral[1:b_iDim]
-- k≥1 cos: spectral[(2k-1)*b_iDim+1 : 2k*b_iDim]
-- k≥1 sin: spectral[2k*b_iDim+1 : (2k+1)*b_iDim]
-"""
 # ── Cached ahat (γ-folded coefficients) for RL/RLZ unstructured eval ────────
 # Avoids repeating the SAtransform! (γ-fold + banded solve) on every
 # evaluate_unstructured call when the source spectral data is unchanged.
@@ -2091,100 +2079,134 @@ end
 
 # ── Scratch buffers for RL/RLZ unstructured eval ────────────────────────────
 
-mutable struct _ScratchInterpRL
-    ak::Matrix{Float64}
-    r_pts::Vector{Float64}
-    λ_pts::Vector{Float64}
-    result::Vector{Float64}
-    npts::Int
-    n_kslots::Int
+# ── Per-point evaluation of the Fourier-azimuth grids (RL, RLZ, RLR; SL, SLZ, SLR) ──────
+#
+# At a point the radial splines of every wavenumber slot (and, in 3-D, every vertical
+# stripe) are summed at the point's radius, the azimuthal series at its azimuth, and in 3-D
+# the vertical column at its height. Two things are shared and computed once:
+#
+#   * the radial B-spline weights. A point's radius selects the same (up to) four cubic
+#     B-splines and weights for every slot and stripe, so they are computed once per radius
+#     (`_si_weights`) and applied to every coefficient column (`_si_apply`): the same terms
+#     in the same order as the scalar `CubicBSpline.SItransform` (accumulated into 0.0), so
+#     the values are bitwise those of one SItransform per column.
+#   * the column (3-D). Points with bitwise-equal radius and azimuth (a vertical column, as
+#     every grid-to-grid and relocation target has) share the Fourier sums and the vertical
+#     transform (CAtransform! / SAtransform! of the column's B-coefficients); each point then
+#     only evaluates the column at its own height. Points are grouped by the bit patterns of
+#     (r, λ) in a hash table, whatever their order, and every result is written to its own
+#     row, so the output order is the input order. The column's coefficients are the ones
+#     a per-point evaluation computes (same inputs, same operations), so the values are
+#     bitwise the per-point ones. A scattered point is a column of one.
+#
+# Nothing of size points × slots is allocated: per call, the result vector and the grouping
+# arrays (3-D) are O(points), the azimuthal cos/sin tables O(wavenumbers).
+
+# Weights (or their `derivative`) of the cubic B-splines m = xm, …, xm + 3 at x, as the
+# scalar SItransform computes them (a spline outside -1 … num_cells + 1 does not exist and
+# contributes nothing).
+@inline function _si_weights(sp::CubicBSpline.SplineParameters, x::Float64, derivative::Int = 0)
+    xm = ceil(Int, (x - sp.xmin - (2.0 * sp.DX)) * sp.DXrecip)
+    hi = sp.num_cells + 1
+    e1 = (xm >= -1) && (xm <= hi)
+    e2 = (xm + 1 >= -1) && (xm + 1 <= hi)
+    e3 = (xm + 2 >= -1) && (xm + 2 <= hi)
+    e4 = (xm + 3 >= -1) && (xm + 3 <= hi)
+    w1 = e1 ? CubicBSpline.basis(sp, xm, x, derivative) : 0.0
+    w2 = e2 ? CubicBSpline.basis(sp, xm + 1, x, derivative) : 0.0
+    w3 = e3 ? CubicBSpline.basis(sp, xm + 2, x, derivative) : 0.0
+    w4 = e4 ? CubicBSpline.basis(sp, xm + 3, x, derivative) : 0.0
+    return (xm, e1, e2, e3, e4, w1, w2, w3, w4)
 end
 
-mutable struct _ScratchInterpRLZ
-    spline_vals::Array{Float64, 3}
-    r_pts::Vector{Float64}
-    λ_pts::Vector{Float64}
-    z_pts::Vector{Float64}
-    result::Vector{Float64}
-    npts::Int
-    b_kDim::Int
-    n_kslots::Int
+# Σ weight × coefficient over the existing splines, for coefficient column `c` of `A`.
+@inline function _si_apply(A::AbstractMatrix{Float64}, c::Int, W)
+    xm, e1, e2, e3, e4, w1, w2, w3, w4 = W
+    u = 0.0
+    e1 && (u += w1 * A[xm + 2, c])
+    e2 && (u += w2 * A[xm + 3, c])
+    e3 && (u += w3 * A[xm + 4, c])
+    e4 && (u += w4 * A[xm + 5, c])
+    return u
 end
 
-const _INTERP_SCRATCH_RL  = Dict{UInt64, _ScratchInterpRL}()
-const _INTERP_SCRATCH_RLZ = Dict{UInt64, _ScratchInterpRLZ}()
-
-function _get_scratch_rl(grid_id::UInt64, npts::Int, n_kslots::Int)
-    s = get(_INTERP_SCRATCH_RL, grid_id, nothing)
-    if s !== nothing && s.npts >= npts && s.n_kslots >= n_kslots
-        fill!(s.ak, 0.0)
-        fill!(s.result, 0.0)
-        return s
+# Σ_k 2(a_k cos kλ − b_k sin kλ) + a_0 over the slots of stripe `off` (FFTW halfcomplex:
+# the "imag" slot holds MINUS the sine amplitude, so the sine term is subtracted).
+@inline function _fourier_sum(A::AbstractMatrix{Float64}, off::Int, W, K::Int,
+                              cs::Vector{Float64}, sn::Vector{Float64})
+    val = _si_apply(A, off + 1, W)
+    for k in 1:K
+        val += 2.0 * (_si_apply(A, off + 2k, W) * cs[k] - _si_apply(A, off + 2k + 1, W) * sn[k])
     end
-    np = s === nothing ? npts : max(s.npts, npts)
-    nk = s === nothing ? n_kslots : max(s.n_kslots, n_kslots)
-    s = _ScratchInterpRL(zeros(Float64, np, nk), zeros(Float64, np),
-                         zeros(Float64, np), zeros(Float64, np), np, nk)
-    _INTERP_SCRATCH_RL[grid_id] = s
-    return s
+    return val
 end
 
-function _get_scratch_rlz(grid_id::UInt64, npts::Int, b_kDim::Int, n_kslots::Int)
-    s = get(_INTERP_SCRATCH_RLZ, grid_id, nothing)
-    if s !== nothing && s.npts >= npts && s.b_kDim >= b_kDim && s.n_kslots >= n_kslots
-        fill!(s.spline_vals, 0.0)
-        fill!(s.result, 0.0)
-        return s
+@inline function _fill_cos_sin!(cs::Vector{Float64}, sn::Vector{Float64}, λ::Float64, K::Int)
+    for k in 1:K
+        cs[k] = cos(k * λ)
+        sn[k] = sin(k * λ)
     end
-    np = s === nothing ? npts : max(s.npts, npts)
-    bk = s === nothing ? b_kDim : max(s.b_kDim, b_kDim)
-    nk = s === nothing ? n_kslots : max(s.n_kslots, n_kslots)
-    s = _ScratchInterpRLZ(zeros(Float64, np, bk, nk), zeros(Float64, np),
-                          zeros(Float64, np), zeros(Float64, np),
-                          zeros(Float64, np), np, bk, nk)
-    _INTERP_SCRATCH_RLZ[grid_id] = s
-    return s
+    return nothing
 end
 
-function _eval_unstructured_rl(source::SpringsteelGrid, pts::AbstractMatrix{Float64}, sv::Int)
-    gp = source.params
-    b_iDim = gp.b_iDim
-    kDim = gp.iDim + gp.patchOffsetL
+# Group the rows of `pts` by the bit patterns of (r, λ). Returns `order` (the rows sorted by
+# column, stable: a column's rows in input order) and `starts` (column c's rows are
+# order[starts[c]:starts[c + 1] - 1]); columns are numbered in order of first appearance.
+function _group_columns(pts::AbstractMatrix{Float64})
     npts = size(pts, 1)
-    n_kslots = 1 + 2 * kDim
-
-    sc = _get_scratch_rl(objectid(source), npts, n_kslots)
-    r_view = view(pts, :, 1)
-    λ_view = view(pts, :, 2)
-
-    a_cache = _get_ahat_cache_rl(source, sv)
-    sp0 = source.ibasis.data[1, sv]
-    for slot in 1:n_kslots
-        CubicBSpline.SItransform(sp0.params, view(a_cache, :, slot),
-                                 r_view, view(sc.ak, 1:npts, slot))
-    end
-
-    result = sc.result
+    ids = Dict{NTuple{2,UInt64},Int}()
+    sizehint!(ids, npts)
+    col = Vector{Int}(undef, npts)
     for n in 1:npts
-        f = sc.ak[n, 1]
-        λ = pts[n, 2]
-        # FFTW halfcomplex convention: the "imag" slot holds the NEGATIVE sine
-        # sum, so synthesis is a0 + Σ 2(aR cos kλ − aI sin kλ). The previous
-        # `+ sin` sign silently flipped every sine (odd-in-λ) component of the
-        # evaluated field.
-        for k in 1:kDim
-            f += 2.0 * (sc.ak[n, 2k] * cos(k * λ) - sc.ak[n, 2k + 1] * sin(k * λ))
-        end
-        result[n] = f
+        key = (reinterpret(UInt64, pts[n, 1]), reinterpret(UInt64, pts[n, 2]))
+        col[n] = get!(ids, key, length(ids) + 1)
     end
-    return view(result, 1:npts)
+    ncol = length(ids)
+    starts = zeros(Int, ncol + 1)
+    for n in 1:npts
+        starts[col[n] + 1] += 1
+    end
+    starts[1] = 1
+    for c in 1:ncol
+        starts[c + 1] += starts[c]
+    end
+    next = starts[1:ncol]
+    order = Vector{Int}(undef, npts)
+    for n in 1:npts
+        c = col[n]
+        order[next[c]] = n
+        next[c] += 1
+    end
+    return order, starts
 end
-
-# ── Unstructured evaluation: Spline+Fourier+Chebyshev (RLZ, SLZ) ─────────
 
 """
-Evaluate 3D Spline+Fourier+Chebyshev grid (RLZ or SLZ) at unstructured points.
-Batched per-wavenumber per-z-mode spline evaluation.
+Evaluate a 2-D Spline+Fourier grid (RL or SL) at unstructured points.
+
+RL/SL spectral layout: wavenumber-interleaved (flat), p = k*2 (see TRAP-1).
+- k=0: spectral[1:b_iDim]
+- k≥1 cos: spectral[(2k-1)*b_iDim+1 : 2k*b_iDim]
+- k≥1 sin: spectral[2k*b_iDim+1 : (2k+1)*b_iDim]
+"""
+function _eval_unstructured_rl(source::SpringsteelGrid, pts::AbstractMatrix{Float64}, sv::Int)
+    gp = source.params
+    K = gp.iDim + gp.patchOffsetL
+    npts = size(pts, 1)
+    A = _get_ahat_cache_rl(source, sv)
+    spp = source.ibasis.data[1, sv].params
+    cs = Vector{Float64}(undef, K)
+    sn = Vector{Float64}(undef, K)
+    result = Vector{Float64}(undef, npts)
+    for n in 1:npts
+        W = _si_weights(spp, pts[n, 1])
+        _fill_cos_sin!(cs, sn, pts[n, 2], K)
+        result[n] = _fourier_sum(A, 0, W, K, cs, sn)
+    end
+    return result
+end
+
+"""
+Evaluate a 3-D Spline+Fourier+Chebyshev grid (RLZ or SLZ) at unstructured points.
 
 RLZ/SLZ spectral layout: z-major, then wavenumber-interleaved.
 Within each z-level block (TRAP-1: p = (k-1)*2 for k≥1):
@@ -2193,103 +2215,48 @@ Within each z-level block (TRAP-1: p = (k-1)*2 for k≥1):
 - k≥1 sin: b_iDim + ((k-1)*2+1)*b_iDim + 1
 """
 function _eval_unstructured_rlz(source::SpringsteelGrid, pts::AbstractMatrix{Float64}, sv::Int)
-    gp = source.params
-    b_iDim = gp.b_iDim
-    b_kDim = gp.b_kDim
-    kDim_wn = gp.iDim + gp.patchOffsetL
-    npts = size(pts, 1)
-    n_kslots = 1 + 2 * kDim_wn
-
-    sc = _get_scratch_rlz(objectid(source), npts, b_kDim, n_kslots)
-    r_view = view(pts, :, 1)
-
-    a_cache = _get_ahat_cache_rlz(source, sv)
-    sp0 = source.ibasis.data[1, sv]
-
-    for z_b in 1:b_kDim
-        stripe_offset = (z_b - 1) * n_kslots
-        for slot in 1:n_kslots
-            CubicBSpline.SItransform(sp0.params, view(a_cache, :, stripe_offset + slot),
-                                     r_view, view(sc.spline_vals, 1:npts, z_b, slot))
-        end
-    end
-
-    result = sc.result
-    cheb_col = source.kbasis.data[sv]
-
-    for n in 1:npts
-        λ = pts[n, 2]
-        z = pts[n, 3]
-
-        for z_b in 1:b_kDim
-            val = sc.spline_vals[n, z_b, 1]
-            # FFTW halfcomplex: "imag" slots hold the NEGATIVE sine sum (see
-            # _eval_unstructured_rl) — synthesis subtracts the sine term.
-            for k in 1:kDim_wn
-                val += 2.0 * (sc.spline_vals[n, z_b, 2k] * cos(k * λ) -
-                              sc.spline_vals[n, z_b, 2k + 1] * sin(k * λ))
-            end
-            cheb_col.b[z_b] = val
-        end
-
-        CAtransform!(cheb_col)
-        result[n] = _cheb_eval_single(cheb_col, z)
-    end
-    return view(result, 1:npts)
+    return _eval_unstructured_fourier_3d(source, pts, sv, source.kbasis.data[sv])
 end
 
-# ── Unstructured evaluation: Spline+Fourier+Spline (RLR, SLR) ────────────
-#
-# Spectral layout is identical to RLZ/SLZ — z-major × wavenumber-interleaved
-# (TRAP-1: p = (k-1)*2). The k direction uses cubic B-spline rather than
-# Chebyshev: after the per-point Fourier sum collects k-spline B-coefficients,
-# call SAtransform!(kspl) to recover spline A-coefficients, then evaluate the
-# spline at the target z.
+# RLR / SLR: the same layout with a cubic B-spline vertical. The column's B-coefficients
+# go through SAtransform! (vertical BCs and filter) and the spline is read at each height.
 function _eval_unstructured_rlr(source::SpringsteelGrid, pts::AbstractMatrix{Float64}, sv::Int)
+    return _eval_unstructured_fourier_3d(source, pts, sv, source.kbasis.data[sv])
+end
+
+_vertical_coeffs!(col::Chebyshev.Chebyshev1D) = CAtransform!(col)
+_vertical_coeffs!(col::CubicBSpline.Spline1D) = SAtransform!(col)
+_vertical_at(col::Chebyshev.Chebyshev1D, z::Float64) = _cheb_eval_single(col, z)
+_vertical_at(col::CubicBSpline.Spline1D, z::Float64) = CubicBSpline.SItransform(col.params, col.a, z, 0)
+
+# Function barrier on the vertical column type (the basis containers are abstractly typed).
+function _eval_unstructured_fourier_3d(source::SpringsteelGrid, pts::AbstractMatrix{Float64},
+                                       sv::Int, vcol)
     gp = source.params
-    b_iDim = gp.b_iDim
     b_kDim = gp.b_kDim
-    kDim_wn = gp.iDim + gp.patchOffsetL
+    K = gp.iDim + gp.patchOffsetL
+    nk = 1 + 2K
     npts = size(pts, 1)
-    n_kslots = 1 + 2 * kDim_wn
-
-    sc = _get_scratch_rlz(objectid(source), npts, b_kDim, n_kslots)
-    r_view = view(pts, :, 1)
-
-    a_cache = _get_ahat_cache_rlz(source, sv)
-    sp0 = source.ibasis.data[1, sv]
-
-    for z_b in 1:b_kDim
-        stripe_offset = (z_b - 1) * n_kslots
-        for slot in 1:n_kslots
-            CubicBSpline.SItransform(sp0.params, view(a_cache, :, stripe_offset + slot),
-                                     r_view, view(sc.spline_vals, 1:npts, z_b, slot))
-        end
-    end
-
-    result = sc.result
-    kspl = source.kbasis.data[sv]
-
-    for n in 1:npts
-        λ = pts[n, 2]
-        z = pts[n, 3]
-
+    A = _get_ahat_cache_rlz(source, sv)
+    spp = source.ibasis.data[1, sv].params
+    cs = Vector{Float64}(undef, K)
+    sn = Vector{Float64}(undef, K)
+    result = Vector{Float64}(undef, npts)
+    order, starts = _group_columns(pts)
+    for c in 1:(length(starts) - 1)
+        first_row = order[starts[c]]
+        W = _si_weights(spp, pts[first_row, 1])
+        _fill_cos_sin!(cs, sn, pts[first_row, 2], K)
         for z_b in 1:b_kDim
-            val = sc.spline_vals[n, z_b, 1]
-            # FFTW halfcomplex: "imag" slots hold the NEGATIVE sine sum (see
-            # _eval_unstructured_rl) — synthesis subtracts the sine term. The
-            # former `+ sin` here mirror-imaged every odd-in-λ component.
-            for k in 1:kDim_wn
-                val += 2.0 * (sc.spline_vals[n, z_b, 2k] * cos(k * λ) -
-                              sc.spline_vals[n, z_b, 2k + 1] * sin(k * λ))
-            end
-            kspl.b[z_b] = val
+            vcol.b[z_b] = _fourier_sum(A, (z_b - 1) * nk, W, K, cs, sn)
         end
-
-        SAtransform!(kspl)
-        result[n] = CubicBSpline.SItransform(kspl.params, kspl.a, z, 0)
+        _vertical_coeffs!(vcol)
+        for j in starts[c]:(starts[c + 1] - 1)
+            n = order[j]
+            result[n] = _vertical_at(vcol, pts[n, 3])
+        end
     end
-    return view(result, 1:npts)
+    return result
 end
 
 # ── Unified unstructured evaluation dispatch ──────────────────────────────

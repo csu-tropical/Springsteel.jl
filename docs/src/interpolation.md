@@ -327,6 +327,6 @@ set_boundary_values!
 
 - [SpringsteelGrid](springsteel_grid.md) — grid construction + geometry
   type parameters
-- [Grid Relocation](relocation.md) — closely related: RL/RLZ grid shift
+- [Grid Relocation](relocation.md) — closely related: RL/RLZ/RLR grid shift
   via the same unstructured evaluation path
 - [Tutorial](tutorial.md) — worked examples using imported data

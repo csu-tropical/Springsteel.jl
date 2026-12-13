@@ -84,7 +84,7 @@ Full documentation lives at **[csu-tropical.github.io/Springsteel.jl/dev/](https
 | [Solver Framework](https://csu-tropical.github.io/Springsteel.jl/dev/solver/) | Operator algebra DSL, `solve` / `solve!`, backends, block systems |
 | [Multi-Patch Grids](https://csu-tropical.github.io/Springsteel.jl/dev/multipatch/) | Chain / embedded topologies with R3X coupling |
 | [Interpolation](https://csu-tropical.github.io/Springsteel.jl/dev/interpolation/) | Data import, same-geometry and cross-geometry interpolation |
-| [Grid Relocation](https://csu-tropical.github.io/Springsteel.jl/dev/relocation/) | RL/RLZ coordinate-shift for vortex-tracking workflows |
+| [Grid Relocation](https://csu-tropical.github.io/Springsteel.jl/dev/relocation/) | RL/RLZ/RLR coordinate-shift for vortex-tracking workflows |
 | [Spectral Filtering](https://csu-tropical.github.io/Springsteel.jl/dev/filtering/) | Wavenumber-domain filters for Fourier and Chebyshev bases |
 | [CubicBSpline](https://csu-tropical.github.io/Springsteel.jl/dev/cubicbspline/) / [Fourier](https://csu-tropical.github.io/Springsteel.jl/dev/fourier/) / [Chebyshev](https://csu-tropical.github.io/Springsteel.jl/dev/chebyshev/) | Low-level basis module reference |
 | [Contributing](https://csu-tropical.github.io/Springsteel.jl/dev/contributing/) | Dev workflow, test conventions, architecture invariants, roadmap |
