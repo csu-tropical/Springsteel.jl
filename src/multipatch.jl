@@ -1871,28 +1871,22 @@ function evaluate_grid_points(grid::_RLGrid, pts::AbstractMatrix{Float64};
     end
 
     out = zeros(Float64, npts, nvars, 5)
-    ak0 = Matrix{Float64}(undef, npts, n_kslots)   # radial value
-    ak1 = Matrix{Float64}(undef, npts, n_kslots)   # ∂r
-    ak2 = Matrix{Float64}(undef, npts, n_kslots)   # ∂²r
-    r_view = view(pts, :, 1)
 
     for v in 1:nvars
         a_cache = _get_ahat_cache_rl(grid, v)
-        sp0 = grid.ibasis.data[1, v]
-        for slot in 1:n_kslots
-            a_slice = view(a_cache, :, slot)
-            CubicBSpline.SItransform(sp0.params, a_slice, r_view,
-                                     view(ak0, :, slot), 0)
-            CubicBSpline.SItransform(sp0.params, a_slice, r_view,
-                                     view(ak1, :, slot), 1)
-            CubicBSpline.SItransform(sp0.params, a_slice, r_view,
-                                     view(ak2, :, slot), 2)
-        end
+        spp = grid.ibasis.data[1, v].params
         @inbounds for n in 1:npts
+            # The radial B-spline weights (value, ∂r, ∂²r) depend on the radius only:
+            # computed once per point and applied to every slot, the same terms in the same
+            # order as one scalar SItransform per slot (bitwise).
+            r = pts[n, 1]
+            W0 = _si_weights(spp, r, 0)
+            W1 = _si_weights(spp, r, 1)
+            W2 = _si_weights(spp, r, 2)
             λ = pts[n, 2]
-            f   = ak0[n, 1]
-            fr  = ak1[n, 1]
-            frr = ak2[n, 1]
+            f   = _si_apply(a_cache, 1, W0)
+            fr  = _si_apply(a_cache, 1, W1)
+            frr = _si_apply(a_cache, 1, W2)
             fl  = 0.0
             fll = 0.0
             # FFTW halfcomplex convention: the "imag" slot holds the NEGATIVE
@@ -1902,10 +1896,10 @@ function evaluate_grid_points(grid::_RLGrid, pts::AbstractMatrix{Float64};
             for k in 1:kn
                 ck = cos(k * λ)
                 sk = sin(k * λ)
-                aR0 = ak0[n, 2k]; aI0 = ak0[n, 2k + 1]
+                aR0 = _si_apply(a_cache, 2k, W0); aI0 = _si_apply(a_cache, 2k + 1, W0)
                 f   += 2.0 * (aR0 * ck - aI0 * sk)
-                fr  += 2.0 * (ak1[n, 2k] * ck - ak1[n, 2k + 1] * sk)
-                frr += 2.0 * (ak2[n, 2k] * ck - ak2[n, 2k + 1] * sk)
+                fr  += 2.0 * (_si_apply(a_cache, 2k, W1) * ck - _si_apply(a_cache, 2k + 1, W1) * sk)
+                frr += 2.0 * (_si_apply(a_cache, 2k, W2) * ck - _si_apply(a_cache, 2k + 1, W2) * sk)
                 fl  += 2.0 * k * (-aR0 * sk - aI0 * ck)
                 fll -= 2.0 * k * k * (aR0 * ck - aI0 * sk)
             end
@@ -1976,6 +1970,8 @@ function evaluate_grid_points(grid::_RLRGrid, pts::AbstractMatrix{Float64},
     rk1 = Array{Float64,3}(undef, nur, n_kslots, b_kDim)   # ∂r
     rk2 = Array{Float64,3}(undef, nur, n_kslots, b_kDim)   # ∂²r
     B = Matrix{Float64}(undef, b_kDim, 5)                  # f, ∂r, ∂²r, ∂λ, ∂²λ
+    cs = Vector{Float64}(undef, kDim_wn)                   # cos kλ, sin kλ of a column
+    sn = Vector{Float64}(undef, kDim_wn)
     nA = b_kDim + 2                                        # cubic B-spline a size
     A = Matrix{Float64}(undef, 0, 5)                       # sized after kspl below
 
@@ -2003,6 +1999,11 @@ function evaluate_grid_points(grid::_RLRGrid, pts::AbstractMatrix{Float64},
             λ = pts[n, 2]
             u = col_ur[n]
             kn = kmax === nothing ? kDim_wn : min(kDim_wn, kmax[n])
+            # cos kλ, sin kλ once per column, not once per vertical stripe (same values)
+            for k in 1:kn
+                cs[k] = cos(k * λ)
+                sn[k] = sin(k * λ)
+            end
             for z_b in 1:b_kDim
                 f   = rk0[u, 1, z_b]
                 fr  = rk1[u, 1, z_b]
@@ -2012,8 +2013,8 @@ function evaluate_grid_points(grid::_RLRGrid, pts::AbstractMatrix{Float64},
                 # FFTW halfcomplex convention: the "imag" slot holds the
                 # NEGATIVE sine sum (see evaluate_grid_points(::_RLGrid)).
                 for k in 1:kn
-                    ck = cos(k * λ)
-                    sk = sin(k * λ)
+                    ck = cs[k]
+                    sk = sn[k]
                     aR0 = rk0[u, 2k, z_b]; aI0 = rk0[u, 2k + 1, z_b]
                     f   += 2.0 * (aR0 * ck - aI0 * sk)
                     fr  += 2.0 * (rk1[u, 2k, z_b] * ck - rk1[u, 2k + 1, z_b] * sk)
