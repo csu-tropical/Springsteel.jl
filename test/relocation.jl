@@ -837,4 +837,69 @@
             end
         end
     end
+
+    # ── Relocation of coupled multigrids (after multiGridTransform!) ───────
+    #
+    # After multiGridTransform! every R3X child patch carries per-slot border coefficients in
+    # the wavenumber registry (both sides for the fine middle patch of a coarse-fine-coarse
+    # chain and for an embedded nest). A zero-shift relocate_grid! of the multigrid should
+    # then equal one in-place transform round trip of each patch, which reads that registry.
+    #
+    # Patches without a registry entry (the outermost patch of a chain) do, to rounding. The
+    # registry-carrying children do NOT (measured 3.0e-2 to 5.3e-2 relative on RL, RLZ and
+    # RLR, capped or not; single- and both-sided children alike): the fast and per-point paths
+    # evaluate the source through `_make_eval_grid`, a fresh `createGrid(source.params)` that
+    # has no registry entry, so the child's coupled borders are read as zero. Copying the
+    # source's registry entry to the evaluation grid closes it to 1.4e-15 (checked outside the
+    # suite). The defect predates the RLR relocation and the payload fix (`_make_eval_grid` is
+    # unchanged since relocation was added), so it is recorded here as broken, not fixed.
+    @testset "coupled multigrid: zero shift vs per-patch round trips ($geom, $kind, cap $cap)" for
+            geom in ("RL", "RLZ", "RLR"), kind in (:chain3, :cfc, :embedded), cap in (0, 112)
+        vars = Dict("u" => 1)
+        cfg = Dict{Symbol,Any}(:geometry => geom, :vars => vars,
+            :BCL => Dict("u" => NaturalBC()), :BCR => Dict("u" => NaturalBC()))
+        if kind === :embedded
+            cfg[:topology] = :embedded
+            cfg[:domains] = [(0.0, 10.0), (2.0, 6.0)]; cfg[:cells] = [10, 8]
+        else
+            cfg[:topology] = :chain; cfg[:cells] = 8
+            cfg[:boundaries] = kind === :cfc ? [0.0, 4.0, 6.0, 10.0] : [0.0, 1.0, 3.0, 7.0]
+        end
+        cap > 0 && (cfg[:max_ring_points] = cap)
+        if geom == "RLR"
+            cfg[:kMin] = 0.0; cfg[:kMax] = 2.0; cfg[:num_cells_k] = 6
+        elseif geom == "RLZ"
+            cfg[:kMin] = 0.0; cfg[:kMax] = 2.0; cfg[:kDim] = 8
+            cfg[:BCB] = Dict("u" => Chebyshev.R0); cfg[:BCT] = Dict("u" => Chebyshev.R0)
+        end
+        mg = createMultiGrid(cfg)
+        fz(r, λ, z) = exp(-r / 3) * (1 + 0.5cos(λ) + 0.3sin(2λ) + 0.2cos(3λ)) * (1 + z + cos(3z))
+        for p in mg.mpg.patches
+            pts = getGridpoints(p)
+            for i in axes(pts, 1)
+                p.physical[i, 1, 1] = fz(pts[i, 1], pts[i, 2], size(pts, 2) == 3 ? pts[i, 3] : 0.0)
+            end
+        end
+        spectralTransform!(mg)
+        multiGridTransform!(mg)
+        saved = [(copy(p.spectral), copy(p.physical)) for p in mg.mpg.patches]
+        refs = map(mg.mpg.patches) do p
+            spectralTransform!(p); gridTransform!(p)
+            copy(p.physical[:, :, 1])
+        end
+        for (p, sv) in zip(mg.mpg.patches, saved)
+            p.spectral .= sv[1]; p.physical .= sv[2]
+        end
+        coupled = [Springsteel._has_wavenumber_ahat(p) for p in mg.mpg.patches]
+        @test any(coupled) && !all(coupled)
+        relocate_grid!(mg, (0.0, 0.0))
+        for (k, p) in enumerate(mg.mpg.patches)
+            err = maximum(abs.(p.physical[:, :, 1] .- refs[k])) / maximum(abs, refs[k])
+            if coupled[k]
+                @test_broken err < 1e-12
+            else
+                @test err < 1e-12
+            end
+        end
+    end
 end
