@@ -22,6 +22,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `save_grid`/`load_grid` and `createMultiGrid` (`:max_ring_points`, `:capped_ring_layout`).
   New test group `capped_rings`, including a bitwise check of the default grids, transforms and
   tiles against fingerprints recorded on the commit before the option.
+- **Relocation of RLR grids** (spline radius × Fourier azimuth × spline vertical):
+  `relocate_grid`, `relocate_grid!` and `grid_center` accept RLR grids, which used to throw
+  `ArgumentError`, with the RL/RLZ API unchanged: every boundary option (`:nan`,
+  `:nearest`, `:azimuthal_mean` and `:bc_respecting` through the per-point path),
+  `taper_width`, and multigrid `relocate_grid!` on RLR chains, including offset patches and
+  an `embedded_in` outer grid (an RRR outer grid is read in `(x, y, z)`). The fast path is
+  the RLZ one with a B-spline vertical: the Fourier sum of the source's radial splines gives
+  each shifted column's vertical B-coefficients, `SAtransform!` applies the vertical BCs and
+  `l_q` filter, and the column is read at the vertical mish points; ring point counts and
+  azimuths are read from the target's ring objects. All variables and all seven physical
+  slots are filled by the grid's own refit. Measured: a zero shift equals one transform round
+  trip in every slot to 1e-10 (also with `wavenumber_cut = :ring_zeros`, `axis_regularity`
+  and `max_wavenumber`); a separable field `f(x, y)·g(z)` relocates to the RL relocation of
+  `f` times `g` after one more vertical round trip, to 1e-12, for every boundary option,
+  with a taper, and on single and embedded chains; on a 20-cell grid shifted by
+  `(0.7, −0.4)` and `(−0.5, 0.9)`, fields odd in `y` and non-separable in `z` are within
+  3× the error of a direct fit of the exact shifted values in value, ∂r, ∂λ and ∂z, and the
+  fast path agrees with the per-point path to 1.3e-6. The per-point path's out-of-bounds
+  wavenumber-0 fill and taper now evaluate a B-spline vertical as well as a Chebyshev one
+  (bitwise unchanged on RLZ). Cost per horizontal point is one Fourier sum over the vertical
+  B-coefficients, one banded vertical solve and one mish evaluation; 1.4 s for a 354,240-point
+  grid, where RLZ takes 2.1 s at the same size.
+
+### Fixed
+
+- **Behaviour correction: the fast relocation paths of RL and RLZ (`relocate_grid`,
+  `relocate_grid!`, and the patches of a multigrid `relocate_grid!` that have no outer
+  environment) mirrored every odd-in-λ component of the source.** Their per-ring Fourier
+  synthesis added the half-complex sine slot, which holds minus the sine amplitude, so the
+  source was read at `(x, −y)` instead of `(x, y)`: the same sign error that 1.4.0 fixed in
+  `regularGridTransform`. Measured on a 10-cell RL grid of radius 10 holding
+  `1 + 0.3x − 0.2y + 0.02xy`: a zero-shift relocation erred by 5.1 (it now equals one transform
+  round trip of the grid to 1e-10), and a shift of `(0.7, −0.4)` by 3.4 against the shifted
+  analytic field. On a Gaussian-weighted version of that field the fast path now agrees with
+  the `evaluate_unstructured` path (the one `boundary = :bc_respecting` takes) to 1e-6, the
+  difference being their out-of-bounds fill radius. Fields even in `y` were unaffected,
+  which is why the axisymmetric and `x`-shift tests passed. Relocated asymmetric fields change
+  accordingly. The `:bc_respecting` path, the out-of-bounds lookup of an embedded multigrid's
+  outer patch, `evaluate_unstructured`, `evaluate_grid_points` and `regularGridTransform`
+  already used the right sign.
+- **The RLZ fast relocation path filled out-of-bounds points with 0 under `:azimuthal_mean`
+  and `:nearest`.** It evaluated the radial splines only at in-bounds points (whenever a ring
+  had any out-of-bounds point), so the fill read zeros where the RL path reads the source at
+  the clamped source radius: the wavenumber-0 value for `:azimuthal_mean`, the full sum for
+  `:nearest`. It now evaluates every point at its clamped radius unless the strategy is
+  `:nan`, and an RLZ relocation of a field linear in `z` equals the RL relocation of its
+  horizontal part at every level, for every boundary option and with a taper, to 9e-15
+  (it was off by 1.7 under `:azimuthal_mean` and 6.6 under `:nearest` on a 10-cell grid
+  shifted by `(3, −2)`).
 
 ## [1.4.0] - 2026-12-04
 
