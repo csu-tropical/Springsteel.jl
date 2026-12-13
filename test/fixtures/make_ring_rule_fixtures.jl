@@ -1,31 +1,46 @@
 # Generator for ring_rule_default.jld2, the reference for test/capped_rings.jl's
-# "default options are bitwise the present ring rule" checks.
+# "default options reproduce the base-commit grids" checks.
 #
-#     julia --project=test test/fixtures/make_ring_rule_fixtures.jl
+#     julia --project=<env with Springsteel @ 985ee43, JLD2, SharedArrays> test/fixtures/make_ring_rule_fixtures.jl
 #
 # The fixture was written by this script on Springsteel @ 985ee43, the commit before the
 # capped-ring option (`max_ring_points`, `capped_ring_layout`) existed, so it records the
 # behaviour of the hard-coded ring rule N = 4 + 4 i, k_max = i, ymin = π (i - 1) / N.
 # Regenerating it on a later commit only re-records that commit's behaviour; do so only if a
-# deliberate change to the default cylindrical transforms has been reviewed.
+# deliberate change to the default cylindrical transforms has been reviewed. (The script uses
+# only API that exists at 985ee43; run it against a detached worktree of that commit.)
 #
 # Every case fills the physical array with the same deterministic multi-wavenumber field,
 # runs spectralTransform! then gridTransform! (and, where noted, the tile pipeline and the
-# regular-grid output), and stores the bits.
-
+# regular-grid output). The fixture stores
+#   - the structural outputs (ring table incl. the exact ymin values, sizes, a fingerprint of
+#     the gridpoints), which are IEEE arithmetic only and compared exactly everywhere;
+#   - FNV fingerprints of the bits of the floating-point transform outputs (spectral,
+#     physical, tiles, regular), and their values: the spectral array in full, and of the
+#     physical, tile and regular-grid outputs (5 to 7 slots each, 99% of the volume) an
+#     evenly spaced sample of at most RINGRULE_NSAMPLE entries (`ringrule_sample`), which
+#     keeps the file under 0.5 MB. The bits depend on the platform (FFTW codelets and plans,
+#     OpenBLAS/LAPACK kernels, Julia codegen), so the test compares the fingerprints only on
+#     the recording platform (`platform`, below) and the values to a measured tolerance
+#     everywhere.
 using Springsteel
 using Springsteel: CubicBSpline, Chebyshev
 using SharedArrays
 using JLD2
+using LinearAlgebra
 
 const OUT = joinpath(@__DIR__, "ring_rule_default.jld2")
 
 # A smooth field with every azimuthal wavenumber present (an off-centre Gaussian in x, y)
-# plus a vertical structure; deterministic, no RNG.
+# plus a vertical structure; deterministic, no RNG. The two narrower bumps, at r ≈ 29 and
+# r ≈ 85, put O(1e-2) or more of the field into the highest wavenumbers the outer rings
+# carry, so that the values (not only the ring table) see a change of the ring rule there.
 function ringrule_field(r, λ, z, v)
     x = r * cos(λ); y = r * sin(λ)
     return exp(-((x - 7.0 - v)^2 + (y + 3.0)^2) / 150.0) * (1.0 + 0.1 * z) +
-           0.01 * v * x + 0.002 * y * z
+           0.01 * v * x + 0.002 * y * z +
+           0.5 * exp(-((x - 25.0)^2 + (y + 15.0)^2) / 30.0) * (1.0 + 0.05 * z * z) +
+           0.5 * exp(-((x - 60.0)^2 + (y - 60.0)^2) / 30.0)
 end
 
 function fill_physical!(grid)
@@ -62,13 +77,29 @@ function tile_physicals(patch, ntiles)
 end
 
 # FNV-1a over the 64-bit patterns of an array: a deterministic, Julia-version-independent
-# fingerprint of its exact bits (the fixture stores fingerprints, not the arrays, to stay small).
+# fingerprint of its exact bits.
 function bits_fingerprint(a::AbstractArray{Float64})
     h = 0xcbf29ce484222325
     for x in a
         h = (h ⊻ reinterpret(UInt64, x)) * 0x00000100000001b3
     end
     return h
+end
+
+# Evenly spaced entries of a (column-major) array, endpoints included; deterministic.
+const RINGRULE_NSAMPLE = 1024
+ringrule_sample_idx(n::Integer) = unique(round.(Int, range(1, n; length = min(n, RINGRULE_NSAMPLE))))
+ringrule_sample(a::AbstractArray{Float64}) = a[ringrule_sample_idx(length(a))]
+
+# What the transform bits depend on beyond the source: CPU, OS, Julia (codegen), FFTW and BLAS.
+function ringrule_platform()
+    return Dict{String,String}(
+        "arch"     => string(Sys.ARCH),
+        "os"       => string(Sys.KERNEL),
+        "cpu"      => Sys.CPU_NAME,
+        "julia"    => string(VERSION),
+        "fftw"     => string(Springsteel.Fourier.FFTW.get_provider()),
+        "blas"     => string(LinearAlgebra.BLAS.get_config()))
 end
 
 function run_case(gp; ntiles = 0, regular = false)
@@ -85,16 +116,31 @@ function run_case(gp; ntiles = 0, regular = false)
         "jDim"       => grid.params.jDim,
         "b_jDim"     => grid.params.b_jDim,
         "spectral_size" => collect(size(spec)),
-        "spectral"   => bits_fingerprint(spec),
         "physical_size" => collect(size(grid.physical)),
-        "physical"   => bits_fingerprint(grid.physical))
+        "spectral"   => spec,
+        "physical"   => copy(grid.physical))
     if ntiles > 0
-        d["tiles"] = [bits_fingerprint(t) for t in tile_physicals(grid, ntiles)]
+        d["tiles"] = tile_physicals(grid, ntiles)
     end
     if regular
-        d["regular"] = bits_fingerprint(regularGridTransform(grid, getRegularGridpoints(grid)))
+        d["regular"] = regularGridTransform(grid, getRegularGridpoints(grid))
     end
+    for key in ("spectral", "physical", "regular")
+        haskey(d, key) && (d[key * "_bits"] = bits_fingerprint(d[key]))
+    end
+    haskey(d, "tiles") && (d["tiles_bits"] = [bits_fingerprint(t) for t in d["tiles"]])
     return d
+end
+
+# What the fixture keeps of a run_case result: everything but the large outputs, which are
+# kept as fingerprints (above) and samples.
+function ringrule_record(d)
+    r = Dict{String,Any}(k => v for (k, v) in d if k ∉ ("physical", "tiles", "regular"))
+    r["physical_sample"] = ringrule_sample(d["physical"])
+    haskey(d, "regular") && (r["regular_sample"] = ringrule_sample(d["regular"]))
+    haskey(d, "tiles") && (r["tiles_sizes"] = [collect(size(t)) for t in d["tiles"]];
+                           r["tiles_sample"] = [ringrule_sample(t) for t in d["tiles"]])
+    return r
 end
 
 ringrule_cases() = Dict(
@@ -134,9 +180,10 @@ ringrule_cases() = Dict(
 if abspath(PROGRAM_FILE) == @__FILE__
     res = Dict{String,Any}()
     for (name, (gp, opts)) in ringrule_cases()
-        res[name] = run_case(gp; opts...)
+        res[name] = ringrule_record(run_case(gp; opts...))
         println("case $name: jDim = $(res[name]["jDim"])")
     end
-    jldsave(OUT; cases = res, base = "985ee43")
-    println("wrote $OUT")
+    out = get(ENV, "RING_RULE_FIXTURE_OUT", OUT)
+    jldsave(out; cases = res, base = "985ee43", platform = ringrule_platform())
+    println("wrote $out")
 end

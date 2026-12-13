@@ -12,8 +12,10 @@
 #   :aligned       every ring with N_cap points shares the azimuths of the first such ring
 #   :ring_stagger  the present per-ring half-sector advance, ymin = π (i' - 1) / N_cap
 #
-# The default (max_ring_points = 0) is checked BITWISE against fingerprints recorded on the
-# commit before the option existed (fixtures/make_ring_rule_fixtures.jl, ring_rule_default.jld2).
+# The default (max_ring_points = 0) is checked against the outputs recorded on the commit
+# before the option existed (fixtures/make_ring_rule_fixtures.jl, ring_rule_default.jld2):
+# bitwise on the recording platform, to a measured tolerance elsewhere, and on every platform
+# the default-equivalent spellings must be bitwise equal to the default (see section 1).
 
 include(joinpath(@__DIR__, "fixtures", "make_ring_rule_fixtures.jl"))
 
@@ -71,31 +73,105 @@ include(joinpath(@__DIR__, "fixtures", "make_ring_rule_fixtures.jl"))
         return grid
     end
 
-    # ── 1. default options: bitwise the base-commit ring rule ──────────────────────────────
-    @testset "default options reproduce the base-commit grids bitwise ($name)" for
+    # ── 1. default options: the base-commit ring rule ──────────────────────────────────────
+    #
+    # The fixture (written at 985ee43, before the option existed) records the structural
+    # outputs, fingerprints of the transform bits, the full spectral arrays and samples of the
+    # physical, tile and regular-grid outputs, and the platform it was written on.
+    #
+    # (a) Every platform: the default and the default-equivalent spellings (cap 0 with two
+    #     layouts, caps no ring reaches with every layout) are BITWISE equal to each other in
+    #     this run. That is the platform-independent statement that the option is off by
+    #     default: same code path, same bits.
+    # (b) Every platform: the structural outputs (ring table, the exact ymin bits, sizes,
+    #     gridpoints) equal the recording exactly. They are IEEE arithmetic on table constants
+    #     (no BLAS, FFT or reductions) and were measured exact on aarch64 Julia 1.10/1.12/1.13
+    #     and x86_64 Julia 1.12 (Rosetta), and in CI on Linux x86_64 Julia 1.10 and 1.13.
+    # (c) On the recording platform (same arch, OS, CPU, Julia, FFTW and BLAS): the
+    #     transform outputs equal the recorded bits (fingerprints of the full arrays).
+    # (d) Every platform: the transform outputs equal the recorded values to a tolerance,
+    #     relative to the array's largest magnitude. The bits differ across platforms (FFTW
+    #     codelets and plans, OpenBLAS kernels, FMA contraction in Julia's libm and codegen).
+    #     Measured against the recording (aarch64 Julia 1.12.5, Apple M3) on aarch64 Julia
+    #     1.13.4 and on x86_64 Julia 1.12.7 (Rosetta, no FMA): spectral ≤ 2.1e-16; physical,
+    #     tiles and regular grid ≤ 3.5e-13 (aarch64 Julia 1.10.12 reproduced the bits).
+    #     Tolerances 1e-13 (spectral) and 1e-10 (outputs), ~500× and ~300× the measurement.
+    #     One exception, measured 5.1e-9: the regular-grid z-derivatives of a Chebyshev
+    #     vertical (RLZ) at the vertical endpoints, which `CItransform_matrix` evaluates at
+    #     ξ = ±(1 - 1e-10) through 1/sin(t) and 1/sin³(t) (sin t ≈ 1.4e-5), amplifying the
+    #     coefficient rounding by ~1e13. Those entries are held to 1e-6.
+    ringrule_ref = JLD2.load(joinpath(@__DIR__, "fixtures", "ring_rule_default.jld2"))
+    recorded_here = ringrule_ref["platform"] == ringrule_platform()
+    TOL_SPECTRAL, TOL_OUTPUT, TOL_CHEB_ENDPOINT = 1e-13, 1e-10, 1e-6
+    function within(sample, ref_sample, tol; loose = falses(length(ref_sample)), loose_tol = tol)
+        isequal(isnan.(sample), isnan.(ref_sample)) || return false
+        scale = maximum(x -> isnan(x) ? 0.0 : abs(x), ref_sample)
+        for i in eachindex(sample)
+            isnan(ref_sample[i]) && continue
+            abs(sample[i] - ref_sample[i]) <= (loose[i] ? loose_tol : tol) * scale || return false
+        end
+        return true
+    end
+    # regular-grid sample entries that are z-derivatives (slots 6, 7) at a vertical endpoint
+    function cheb_endpoint_entries(grid, regular)
+        loose = falses(size(regular))
+        grid.kbasis isa Springsteel.ChebyshevBasisArray || return loose[ringrule_sample_idx(length(regular))]
+        z = getRegularGridpoints(grid)[:, 3]
+        zmin, zmax = grid.params.kMin, grid.params.kMax
+        for c in CartesianIndices(regular)
+            p, _, slot = Tuple(c)
+            loose[c] = slot in (6, 7) && (z[p] == zmin || z[p] == zmax)
+        end
+        return loose[ringrule_sample_idx(length(regular))]
+    end
+
+    @testset "default options reproduce the base-commit grids ($name)" for
             (name, (gp, opts)) in ringrule_cases()
-        ref = JLD2.load(joinpath(@__DIR__, "fixtures", "ring_rule_default.jld2"), "cases")[name]
-        # the case as recorded, and the same case with the cap spelled out as "off" or as a
-        # cap no ring reaches (every layout): all must be the recorded bits
+        ref = ringrule_ref["cases"][name]
         maxri = gp.iDim + gp.patchOffsetL
         variants = Any[gp]
         for (cap, lay) in ((0, :cell_stagger), (0, :aligned), (4 + 4maxri, :aligned),
                            (8 + 4maxri, :cell_stagger), (4 + 4maxri, :ring_stagger))
             push!(variants, Springsteel._update_gp(gp; max_ring_points = cap, capped_ring_layout = lay))
         end
-        for g in variants
-            d = run_case(g; opts...)
-            @test d["ring_yDim"] == ref["ring_yDim"]
-            @test d["ring_kmax"] == ref["ring_kmax"]
-            @test d["ring_bDim"] == ref["ring_bDim"]
-            @test reinterpret(UInt64, d["ring_ymin"]) == reinterpret(UInt64, ref["ring_ymin"])
-            @test d["jDim"] == ref["jDim"] && d["b_jDim"] == ref["b_jDim"]
-            @test d["spectral_size"] == ref["spectral_size"] && d["physical_size"] == ref["physical_size"]
-            @test d["gridpoints"] == ref["gridpoints"]
-            @test d["spectral"] == ref["spectral"]
-            @test d["physical"] == ref["physical"]
-            haskey(ref, "tiles") && @test d["tiles"] == ref["tiles"]
-            haskey(ref, "regular") && @test d["regular"] == ref["regular"]
+        runs = [run_case(g; opts...) for g in variants]
+        d = runs[1]
+        # (a) default-equivalent spellings: bitwise the plain default, in this run
+        for e in runs[2:end]
+            @test isequal(e["spectral"], d["spectral"])
+            @test isequal(e["physical"], d["physical"])
+            haskey(d, "tiles") && @test isequal(e["tiles"], d["tiles"])
+            haskey(d, "regular") && @test isequal(e["regular"], d["regular"])
+        end
+        for e in runs
+            # (b) structure: exact everywhere
+            @test e["ring_yDim"] == ref["ring_yDim"]
+            @test e["ring_kmax"] == ref["ring_kmax"]
+            @test e["ring_bDim"] == ref["ring_bDim"]
+            @test reinterpret(UInt64, e["ring_ymin"]) == reinterpret(UInt64, ref["ring_ymin"])
+            @test e["jDim"] == ref["jDim"] && e["b_jDim"] == ref["b_jDim"]
+            @test e["spectral_size"] == ref["spectral_size"] && e["physical_size"] == ref["physical_size"]
+            @test e["gridpoints"] == ref["gridpoints"]
+        end
+        # (c) the recorded bits, on the recording platform
+        if recorded_here
+            @test d["spectral_bits"] == ref["spectral_bits"]
+            @test d["physical_bits"] == ref["physical_bits"]
+            haskey(ref, "tiles_bits") && @test d["tiles_bits"] == ref["tiles_bits"]
+            haskey(ref, "regular_bits") && @test d["regular_bits"] == ref["regular_bits"]
+        end
+        # (d) the recorded values, every platform
+        @test within(d["spectral"], ref["spectral"], TOL_SPECTRAL)
+        @test within(ringrule_sample(d["physical"]), ref["physical_sample"], TOL_OUTPUT)
+        if haskey(ref, "tiles_sample")
+            @test [collect(size(t)) for t in d["tiles"]] == ref["tiles_sizes"]
+            @test all(within(ringrule_sample(t), s, TOL_OUTPUT)
+                      for (t, s) in zip(d["tiles"], ref["tiles_sample"]))
+        end
+        if haskey(ref, "regular_sample")
+            loose = cheb_endpoint_entries(createGrid(gp), d["regular"])
+            @test within(ringrule_sample(d["regular"]), ref["regular_sample"], TOL_OUTPUT;
+                         loose = loose, loose_tol = TOL_CHEB_ENDPOINT)
         end
     end
 

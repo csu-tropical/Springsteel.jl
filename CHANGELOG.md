@@ -22,8 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tiles, tile sizing, the RLR k-filter, relocation, scratch sizing) instead of `4 + 4i'` and
   `k ≤ i'`; the spectral layout is unchanged. Carried by tiles, `_update_gp`, sub-grids,
   `save_grid`/`load_grid` and `createMultiGrid` (`:max_ring_points`, `:capped_ring_layout`).
-  New test group `capped_rings`, including a bitwise check of the default grids, transforms and
-  tiles against fingerprints recorded on the commit before the option.
+  New test group `capped_rings`, including a check of the default grids, transforms and tiles
+  against the outputs recorded on the commit before the option: on every platform the
+  default and its equivalent spellings (cap 0, a cap no ring reaches, every layout) are
+  bitwise equal to each other and the ring table, azimuths and gridpoints equal the
+  recording exactly; the transform outputs equal the recorded bits on the recording platform
+  and the recorded values elsewhere (to 1e-13 spectral, 1e-10 outputs; measured 2e-16 and
+  4e-13 across Julia 1.10–1.13 on aarch64 and x86_64).
 - **Relocation of RLR grids** (spline radius × Fourier azimuth × spline vertical):
   `relocate_grid` and `relocate_grid!` accept RLR grids, which used to throw
   `ArgumentError` (and `grid_center`, which had no RLR method), with the RL/RLZ API
