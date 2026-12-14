@@ -276,8 +276,9 @@ end
             for (col, v, _, _, _) in fb_slots(meta, itf.secondary)
                 filled[col, v] = true
             end
-            @test all(iszero, F.border[:, .!filled])
-            @test all(iszero, P.border[:, .!filled])
+            unfilled = [(c, v) for c in 1:meta.n_slots, v in 1:meta.nvars if !filled[c, v]]
+            @test all(iszero(F.border[j, c, v]) for (c, v) in unfilled, j in 1:3)
+            @test all(iszero(P.border[j, c, v]) for (c, v) in unfilled, j in 1:3)
             # in-place = allocating, bitwise
             G = Springsteel._allocate_payload(meta)
             G.border .= NaN
