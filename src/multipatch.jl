@@ -108,7 +108,8 @@ carries no grid pointers.
 - `scheme::Symbol` — `:per_mode | :reused_2d | :reused_3d`; both ends agree
 - `nvars::Int`
 - `n_modes::Int` — `:per_mode` mode count; `1` otherwise
-- `kDim_couple::Int` — `min(kDim_p, kDim_s)` for `:reused_*`; `0` otherwise
+- `kDim_couple::Int` — the coupled wavenumbers for `:reused_*`: `min(kDim_p, kDim_s)`, and at
+  most the secondary's top ring wavenumber `N_cap/4 - 1` when it has a ring cap; `0` otherwise
 - `b_kDim::Int` — `:reused_3d` Chebyshev levels; `0` otherwise
 - `n_slots::Int` — secondary registry slot count (also the payload's slot dim)
 - `b_iDim_p::Int`, `b_iDim_s::Int` — primary/secondary spline lengths along `:i`
@@ -435,14 +436,14 @@ function PatchInterface(primary::SpringsteelGrid, secondary::SpringsteelGrid,
         n_modes = 1
         kDim_p = primary.params.iDim + primary.params.patchOffsetL
         kDim_s = secondary.params.iDim + secondary.params.patchOffsetL
-        kDim_couple = min(kDim_p, kDim_s)
+        kDim_couple = min(kDim_p, kDim_s, _secondary_top_wavenumber(secondary, kDim_s))
         b_kDim = 0
         n_slots = 2 + 2 * kDim_s
     else  # :reused_3d
         n_modes = 1
         kDim_p = primary.params.iDim + primary.params.patchOffsetL
         kDim_s = secondary.params.iDim + secondary.params.patchOffsetL
-        kDim_couple = min(kDim_p, kDim_s)
+        kDim_couple = min(kDim_p, kDim_s, _secondary_top_wavenumber(secondary, kDim_s))
         b_kDim = primary.params.b_kDim
         n_slots = b_kDim * (1 + 2 * kDim_s)
     end
@@ -458,6 +459,19 @@ function PatchInterface(primary::SpringsteelGrid, secondary::SpringsteelGrid,
 
     return PatchInterface(metadata, primary, secondary,
                           zeros(Float64, 3), zeros(Float64, 3), payload)
+end
+
+# Top wavenumber any ring of the secondary carries: the coupling sends border data up to it and
+# no further. Without a ring cap that is kDim_s = iDim + patchOffsetL (its outermost ring), so
+# the range is the original min(kDim_p, kDim_s). With a cap (`max_ring_points`, per patch) the
+# secondary's rings stop at N_cap/4 - 1: border data above it would sit in the registry for a
+# wavenumber no ring holds, invisible on the rings but summed by every per-point evaluation
+# (`evaluate_grid_points`, relocation). Wavenumbers the secondary carries and the primary does
+# not still get the primary's (zero) border, as on the uncapped grids.
+function _secondary_top_wavenumber(secondary::SpringsteelGrid, kDim_s::Int)
+    gp = secondary.params
+    gp.max_ring_points > 0 || return kDim_s
+    return _cyl_ring_dims(gp.iDim + gp.patchOffsetL, gp)[2]
 end
 
 # ── Coefficient transfer ───────────────────────────────────────────────────
@@ -1338,6 +1352,9 @@ function _validate_multigrid_config(config::Dict{Symbol, Any})
         _require_spline_axis(config, :jMin, :jMax, :num_cells_j, :jDim, geometry, "j")
     _needs_spline_k(geometry) &&
         _require_spline_axis(config, :kMin, :kMax, :num_cells_k, :kDim, geometry, "k")
+
+    npatches = topology == :chain ? length(config[:boundaries]) - 1 : length(config[:domains])
+    _validate_ring_cap_config(config, npatches)
 end
 
 # ── patchOffsetL computation ──────────────────────────────────────────────
@@ -1441,7 +1458,7 @@ function _create_chain(config::Dict{Symbol, Any})
             gp_kwargs[:patchOffsetL] = offsets[k]
         end
         k == 1 && _fill_axis_wavenumber_kwargs!(gp_kwargs, config)
-        _fill_ring_cap_kwargs!(gp_kwargs, config)
+        _fill_ring_cap_kwargs!(gp_kwargs, config, k)
         _fill_shared_axis_kwargs!(gp_kwargs, config, geometry, vars)
         gp = SpringsteelGridParameters(; gp_kwargs...)
         push!(grids, createGrid(gp))
@@ -1462,12 +1479,50 @@ function _fill_axis_wavenumber_kwargs!(gp_kwargs::Dict{Symbol,Any}, config::Dict
     return gp_kwargs
 end
 
-# The ring cap (`max_ring_points`, `capped_ring_layout`) is a property of the whole radius: every
-# patch gets it, and each applies it to its own global ring index (patchOffsetL).
-function _fill_ring_cap_kwargs!(gp_kwargs::Dict{Symbol,Any}, config::Dict{Symbol,Any})
-    haskey(config, :max_ring_points) && (gp_kwargs[:max_ring_points] = Int(config[:max_ring_points]))
-    haskey(config, :capped_ring_layout) && (gp_kwargs[:capped_ring_layout] = Symbol(config[:capped_ring_layout]))
+# The ring cap (`max_ring_points`, `capped_ring_layout`): one value for every patch (a scalar), or
+# one value per patch (a vector or tuple, in patch order). Each patch applies its value to its own
+# global ring index (patchOffsetL). The scalar path is the original one, unchanged.
+_per_patch_value(x) = x isa Union{AbstractVector, Tuple}
+
+function _fill_ring_cap_kwargs!(gp_kwargs::Dict{Symbol,Any}, config::Dict{Symbol,Any}, k::Int)
+    if haskey(config, :max_ring_points)
+        cap = config[:max_ring_points]
+        gp_kwargs[:max_ring_points] = _per_patch_value(cap) ? Int(cap[k]) : Int(cap)
+    end
+    if haskey(config, :capped_ring_layout)
+        lay = config[:capped_ring_layout]
+        gp_kwargs[:capped_ring_layout] = _per_patch_value(lay) ? Symbol(lay[k]) : Symbol(lay)
+    end
     return gp_kwargs
+end
+
+# Per-patch ring caps: one entry per patch, each a valid cap (0, or a multiple of 4 that is at
+# least 8) or a known layout. Scalars are left to the per-patch validation, as before.
+function _validate_ring_cap_config(config::Dict{Symbol,Any}, npatches::Int)
+    if haskey(config, :max_ring_points) && _per_patch_value(config[:max_ring_points])
+        caps = config[:max_ring_points]
+        length(caps) == npatches || throw(ArgumentError(
+            ":max_ring_points has $(length(caps)) entries for $npatches patches: give one value " *
+            "for the whole multigrid, or one value per patch (in patch order)."))
+        for (k, cap) in enumerate(caps)
+            ok = cap isa Integer && (cap == 0 || (cap >= 8 && cap % 4 == 0))
+            ok || throw(ArgumentError(
+                ":max_ring_points for patch $k is $(repr(cap)): each entry must be 0 (no cap) or " *
+                "an integer multiple of 4 that is at least 8."))
+        end
+    end
+    if haskey(config, :capped_ring_layout) && _per_patch_value(config[:capped_ring_layout])
+        lays = config[:capped_ring_layout]
+        length(lays) == npatches || throw(ArgumentError(
+            ":capped_ring_layout has $(length(lays)) entries for $npatches patches: give one value " *
+            "for the whole multigrid, or one value per patch (in patch order)."))
+        for (k, lay) in enumerate(lays)
+            ok = lay isa Union{Symbol, AbstractString} && Symbol(lay) in _CAPPED_RING_LAYOUTS
+            ok || throw(ArgumentError(
+                ":capped_ring_layout for patch $k is $(repr(lay)): use one of $(_CAPPED_RING_LAYOUTS)."))
+        end
+    end
+    return nothing
 end
 
 # ── Embedded factory ──────────────────────────────────────────────────────
@@ -1552,7 +1607,7 @@ function _create_embedded(config::Dict{Symbol, Any})
             gp_kwargs[:patchOffsetL] = offsets[k]
         end
         k == 1 && _fill_axis_wavenumber_kwargs!(gp_kwargs, config)
-        _fill_ring_cap_kwargs!(gp_kwargs, config)
+        _fill_ring_cap_kwargs!(gp_kwargs, config, k)
         _fill_shared_axis_kwargs!(gp_kwargs, config, geometry, vars)
         gp = SpringsteelGridParameters(; gp_kwargs...)
         push!(grids, createGrid(gp))
@@ -1587,7 +1642,12 @@ spline axis has no sensible default domain it must be sized explicitly (see belo
 - `:mubar` (default 3), `:l_q`, `:quadrature`, `:max_wavenumber`, `:fourier_filter`,
   `:chebyshev_filter`, `:spline_filter`, `:positivity` — every patch
 - `:max_ring_points`, `:capped_ring_layout` — the azimuthal ring cap of the Fourier-azimuth
-  cylinders; every patch, each applying it to its own global ring index (`patchOffsetL`)
+  cylinders (RL, RLZ, RLR). A scalar applies to every patch; a vector (or tuple) gives one
+  value per patch, in patch order (`0` = no cap for that patch). Each patch applies its own
+  value to its own global ring index (`patchOffsetL`). An interface couples the wavenumbers
+  the secondary's rings carry: the ones above them are not sent, and the ones the secondary
+  carries but the primary does not are held at zero at the interface (the primary's value).
+  See "Per-patch ring caps" in the multipatch docs.
 - `:wavenumber_cut`, `:BCL_wavenumber`, `:axis_regularity` — the axis treatment of the
   Fourier-azimuth cylinders; the first patch only (the one whose left edge carries `:BCL`)
 
@@ -1614,6 +1674,19 @@ mg = createMultiGrid(Dict(
     :BCR        => Dict("u" => NaturalBC())))
 spectralTransform!(mg)
 multiGridTransform!(mg)
+```
+
+# Example (stepped RL annuli: a constant ring count per patch, doubling outward)
+```julia
+mg = createMultiGrid(Dict(
+    :topology        => :chain,
+    :geometry        => "RL",
+    :boundaries      => [8.0, 16.0, 32.0, 64.0],   # DX 1, 2, 4
+    :cells           => 8,
+    :max_ring_points => [16, 32, 64],              # every ring of patch k has caps[k] points
+    :vars            => Dict("u" => 1),
+    :BCL             => Dict("u" => NaturalBC()),
+    :BCR             => Dict("u" => NaturalBC())))
 ```
 
 # Example (chain of RR patches — i decomposed, j shared)
