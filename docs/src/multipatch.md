@@ -322,12 +322,43 @@ each of its tiles; for an ordinary patch this composition is the identity.
     was fixed for `RL` and `RLR` in v1.1; it is the failure mode to suspect first if a
     nested run diverges from its single-grid control while the single-tile case matches.
 
+### Relaxing a child's border: the free-fit payload
+
+Applying the parent's payload every step *resets* the child's border trio to the parent's.
+A driver that wants the child to keep part of its own border evolution instead can relax
+the trio toward the parent: [`compute_free_border_payload`](@ref) returns the child's own
+**free-fit** border coefficients `F` (the border trio its fit of its current B-vector would
+have with the interface's R3X constraint removed) in exactly the layout, slot order and
+normalisation of the parent's payload `P`, so the two can be blended elementwise and handed
+back through the usual path:
+
+```julia
+P = compute_interface_payload(meta, parent)       # on the parent's process
+F = compute_free_border_payload(meta, child)      # on the child's process
+P.border .= (1 - a) .* P.border .+ a .* F.border  # a = the child's own weight
+apply_interface_payload!(meta, child, P)
+gridTransform!(child)
+```
+
+The R3X fit is affine in the border data, so the blended payload gives
+`(1 - a) × (the pinned fit) + a × (the free fit)`; `a = 0` is the reset and `F` alone
+reproduces the free fit. The free fit uses every other parameter of the child's spline (the
+`l_q` filter, the radial weight, the per-wavenumber axis BCs and ring-zero constraints, the
+other side's BC and border data); `free_sides = (:left, :right)` frees both sides of a child
+with two interfaces. On the tiled path, pass the patch's B-coefficients as `spectral` when
+`child.spectral` no longer holds them (the three-argument `splineTransform!` overwrites it
+with A-coefficients). The three-argument `RLZ` (and `SL`, `SLZ`, `SLR`) tile
+`splineTransform!` does not reload a child's per-wavenumber border data, for any payload;
+the `RL` and `RLR` ones do.
+
 ```@docs
 lerp_payload!
 InterfacePayload
 PatchInterfaceMetadata
 compute_interface_payload
 compute_interface_payload!
+compute_free_border_payload
+compute_free_border_payload!
 apply_interface_payload!
 evaluate_grid_ipoints
 evaluate_grid_points

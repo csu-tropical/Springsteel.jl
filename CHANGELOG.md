@@ -78,6 +78,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (bitwise unchanged on RLZ). Cost per horizontal point is one Fourier sum over the vertical
   B-coefficients, one banded vertical solve and one mish evaluation; 1.4 s for a 354,240-point
   grid, where RLZ takes 2.1 s at the same size.
+- **The secondary's free-fit border payload: `compute_free_border_payload` and
+  `compute_free_border_payload!`.** The mirror of `compute_interface_payload` for the other
+  end of an interface: for every slot the parent's payload fills (and in its layout, slot
+  order and normalisation), the border trio the secondary's own fit of its B-vector would
+  have with the interface side's R3X constraint removed (R0 there; every other spline
+  parameter, the other side's BC and border data, per-wavenumber axis BCs and ring-zero
+  constraints the secondary's). A caller can blend `(1 - a) P + a F` elementwise and apply it
+  with `apply_interface_payload!` to relax a child's border toward its parent instead of
+  resetting it; since the R3X fit is affine in the border data, the result is the same blend
+  of the pinned and the free fits. Every scheme (`:per_mode` R, RZ, RR, RiRk, RRR;
+  `:reused_2d` RL, SL; `:reused_3d` RLZ, RLR, SLZ, SLR), ring caps including unequal
+  per-patch caps (the coupled range `k ≤ min(kDim_p, kDim_s, K_s)`), two-sided secondaries
+  (`free_sides = (:left, :right)` frees both), and an explicit B array (`spectral`, for
+  callers whose `secondary.spectral` holds A-coefficients). Computed on the secondary's own
+  splines through the border Schur complement (no new spline is built), reading only: neither
+  patch is modified, and nothing else changes when it is not called. Measured (test file
+  `test/free_border_payload.jl`, `multipatch` group, aarch64, Julia 1.12): against an R0
+  clone of the secondary built by `createGrid`, ≤ 8.3e-15 relative; for a field both patches
+  represent exactly, F = P to ≤ 5.2e-14; feeding F back reproduces the free fit to ≤ 4.5e-15
+  per slot and ≤ 2.1e-13 through `gridTransform!`; the blend to ≤ 1.9e-15 per slot.
 
 ### Changed
 

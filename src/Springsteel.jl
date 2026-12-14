@@ -284,6 +284,7 @@ export PatchInterface, MultiPatchGrid
 export PatchInterfaceMetadata, InterfacePayload
 export update_interface!, multiGridTransform!
 export compute_interface_payload, compute_interface_payload!
+export compute_free_border_payload, compute_free_border_payload!
 export apply_interface_payload!
 export PatchChain, PatchEmbedded
 export AbstractMultiGrid, SpringsteelMultiGrid, createMultiGrid
