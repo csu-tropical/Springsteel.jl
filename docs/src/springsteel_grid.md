@@ -118,8 +118,9 @@ gp = SpringsteelGridParameters(geometry = "RLR", iMin = 0.0, iMax = 150.0e3, num
   still runs over every wavenumber block, so a cap reduces the physical points and the FFTs,
   not the spline-stage cost.
 - The layouts are defined on the global ring index, so tiles and multipatch patches
-  (`patchOffsetL ≠ 0`) carry exactly the points of the single patch; `createMultiGrid` passes
-  `:max_ring_points` and `:capped_ring_layout` to every patch. `:ring_zeros` constrains the
+  (`patchOffsetL ≠ 0`) carry exactly the points of the single patch; `createMultiGrid` takes
+  `:max_ring_points` and `:capped_ring_layout` as one value for every patch or one value per
+  patch (see [Per-patch ring caps](@ref per-patch-ring-caps)). `:ring_zeros` constrains the
   wavenumbers some ring carries, as without a cap; the wavenumbers no ring carries take no
   constraint.
 

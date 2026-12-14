@@ -29,6 +29,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recording exactly; the transform outputs equal the recorded bits on the recording platform
   and the recorded values elsewhere (to 1e-13 spectral, 1e-10 outputs; measured 2e-16 and
   4e-13 across Julia 1.10–1.13 on aarch64 and x86_64).
+- **Per-patch ring caps on multigrids (stepped nests).** `createMultiGrid` takes
+  `:max_ring_points` and `:capped_ring_layout` either as one value for every patch (the
+  previous behaviour, bitwise) or as one value per patch, in patch order (a vector or tuple;
+  `0` = no cap for that patch); lengths and values are checked, and a bad entry names its
+  patch. Each patch applies its own cap to its own global ring index, so annuli whose first
+  ring is already at the cap hold a constant ring count, and caps doubling outward give a
+  stepped nest (azimuthal spacing within ~2× in each annulus, conformal rings in each
+  patch). At an interface whose sides carry different top wavenumbers `K_p` (primary) and
+  `K_s` (secondary), `PatchInterface` now couples `k ≤ min(kDim_p, kDim_s, K_s)`: a
+  secondary keeps no border data for a wavenumber none of its rings carries. Before, such
+  borders (from a primary with a larger cap) stayed in the secondary's wavenumber registry:
+  invisible on its rings but summed by `evaluate_grid_points` and relocation (measured 0.11
+  to 0.28 of the field at the secondary's own ring points, and 5.1e-3 relative aliased back
+  onto its rings by a zero-shift relocation when the caps differ by 4×). Wavenumbers the
+  secondary carries but the primary does not (`K_p < k ≤ K_s`) receive the primary's zero
+  border, as on uncapped chains, so the secondary holds them at zero at that interface.
+  Tested on RL, RLZ and RLR for chains, coarse-fine-coarse chains and embedded nests with
+  caps doubling and quadrupling outward, decreasing outward, and capped next to uncapped
+  patches: exact (≤ 2.8e-14 relative) for fields each patch can hold whose wavenumbers above
+  a primary's `K_p` vanish to third order at that primary's interface, C² continuous across
+  every interface, ring-consistent, and round-tripped by zero-shift relocation, tiles and
+  `save_grid`/`load_grid`. With one cap for the whole radius no primary carries more than
+  its secondary, so the wavenumbers no longer sent had exact-zero borders: scalar-cap and
+  uncapped multigrids are bitwise unchanged (asserted in the tests; also checked against the
+  previous commit on 120 configurations including payloads, `evaluate_grid_points` and
+  relocation). New file `test/capped_rings_multipatch.jl` in the `capped_rings` group.
 - **Relocation of RLR grids** (spline radius × Fourier azimuth × spline vertical):
   `relocate_grid` and `relocate_grid!` accept RLR grids, which used to throw
   `ArgumentError` (and `grid_center`, which had no RLR method), with the RL/RLZ API
