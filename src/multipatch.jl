@@ -741,6 +741,283 @@ function compute_interface_payload(meta::PatchInterfaceMetadata,
     return payload
 end
 
+# ── Free-fit border payload (the secondary's own fit at the interface) ──────
+#
+# The mirror of `compute_interface_payload` for the other end of an interface. For every
+# slot the primary's payload fills, the border trio of the secondary's own fit of that slot's
+# B-vector with the rank-3 (R3X) constraint of the freed side(s) removed: the fit an R0 spline
+# with every other parameter of the secondary's (cells, quadrature, filter `l_q`, weight,
+# point constraints, the other side's BC and border data) would make.
+#
+# It is formed on the secondary's own spline, without building a free one. The R3X solve is
+# the minimiser of J(a) = ½ aᵀ(P+Q)a − bᵀa over a = Γᵀc + â (Γ the interior selector, the
+# border trio of â fixed). Freeing the trio t adds the stationarity condition
+# Eᵀ((P+Q)a − b) = 0 on the border rows E, and a(t) = a₀ + A₁t is affine in t, so
+#     t = S⁻¹ Eᵀ(b − (P+Q)a₀),   S = Eᵀ(P+Q)A₁   (the border Schur complement, SPD),
+# with a₀ the R3X fit with a zero trio and A₁ the R3X fits of the unit trios from b = 0. This
+# is the free fit exactly (both are the same minimiser over the same space), as long as the
+# two sides' constraints act on disjoint coefficients, which the R3X border and every BC a
+# multipatch secondary can carry satisfy.
+
+# Is `side` of `spline` a rank-3 border (R3X, or the homogeneous R3) that a payload sets?
+_rank3_side(spline::CubicBSpline.Spline1D, side::Symbol) = begin
+    bc = side === :left ? spline.params.BCL : spline.params.BCR
+    bc == CubicBSpline.R3 || haskey(bc, "R3X")
+end
+
+_border_positions(side::Symbol, n::Int) = side === :left ? (1:3) : ((n - 2):n)
+
+# The R3X-form fit a = Γᵀ(PQ \ Γ(b − pq·â)) + â, functional (allocates; reads the spline's
+# matrices only, never its buffers).
+function _free_fit_solve(spline::CubicBSpline.Spline1D, b::Vector{Float64}, ahat::Vector{Float64})
+    γ = spline.gammaBC
+    btilde = γ * (b .- spline.pq * ahat)
+    return (γ' * (spline.pqFactor \ btilde)) .+ ahat
+end
+
+# The border Schur complement of `spline` for the coefficient positions `idx`.
+function _free_border_schur(spline::CubicBSpline.Spline1D, idx::Vector{Int})
+    n = length(spline.a)
+    m = length(idx)
+    A1 = zeros(Float64, n, m)
+    z = zeros(Float64, n)
+    e = zeros(Float64, n)
+    for (j, i) in enumerate(idx)
+        fill!(e, 0.0); e[i] = 1.0
+        A1[:, j] .= _free_fit_solve(spline, z, e)
+    end
+    S = (spline.pq * A1)[idx, :]
+    return lu((S .+ S') ./ 2)
+end
+
+# One slot: the border trio on `side` of the free fit of `b`, into border[:, col, v].
+# `ahat_src` is the slot's border data as the transform would load it (registry or spline).
+function _free_border_slot!(border::Array{Float64,3}, col::Int, v::Int,
+                            spline::CubicBSpline.Spline1D, spectral::AbstractMatrix{Float64},
+                            r1::Int, ahat_src::AbstractVector{Float64}, side::Symbol,
+                            sides::Tuple, cache::IdDict{CubicBSpline.Spline1D,Any})
+    n = length(spline.a)
+    b = Vector{Float64}(undef, n)
+    @inbounds for i in 1:n
+        b[i] = spectral[r1 + i - 1, v]
+    end
+    # The SA solve reads ahat only on splines with an inhomogeneous BC; mirror that.
+    ahat = CubicBSpline._has_ahat(spline) ? Vector{Float64}(ahat_src) : zeros(Float64, n)
+    pos = _border_positions(side, n)
+    if !_rank3_side(spline, side)
+        # No rank-3 border on this side for this variable: the payload is inert for it and its
+        # own fit is already unconstrained there; return that fit's trio.
+        a = _free_fit_solve(spline, b, ahat)
+        @inbounds for j in 1:3
+            border[j, col, v] = a[pos[j]]
+        end
+        return nothing
+    end
+    entry = get!(cache, spline) do
+        freed = Symbol[s for s in sides if _rank3_side(spline, s)]
+        idx = Int[]
+        for s in freed
+            append!(idx, _border_positions(s, n))
+        end
+        (idx, _free_border_schur(spline, idx))
+    end
+    idx, S = entry::Tuple{Vector{Int},Any}
+    @inbounds for i in idx
+        ahat[i] = 0.0
+    end
+    a0 = _free_fit_solve(spline, b, ahat)
+    r = (b .- spline.pq * a0)[idx]
+    t = S \ r
+    o = findfirst(==(pos[1]), idx)
+    @inbounds for j in 1:3
+        border[j, col, v] = t[o + j - 1]
+    end
+    return nothing
+end
+
+# The slot's border data as `gridTransform!` loads it: registry column, else the spline's own.
+@inline _slot_ahat(spline::CubicBSpline.Spline1D, M::Matrix{Float64}, slot::Int) = view(M, :, slot + 1)
+@inline _slot_ahat(spline::CubicBSpline.Spline1D, ::Nothing, ::Int) = spline.ahat
+
+function _validate_free_border_call(payload::InterfacePayload, meta::PatchInterfaceMetadata,
+                                    secondary::SpringsteelGrid, spectral::AbstractMatrix,
+                                    free_sides)
+    payload.side    === meta.secondary_side || throw(ArgumentError(
+        "Payload side :$(payload.side) ≠ metadata secondary_side :$(meta.secondary_side)"))
+    payload.scheme  === meta.scheme || throw(ArgumentError(
+        "Payload scheme :$(payload.scheme) ≠ metadata scheme :$(meta.scheme)"))
+    payload.nvars   == meta.nvars || throw(ArgumentError(
+        "Payload nvars $(payload.nvars) ≠ metadata nvars $(meta.nvars)"))
+    (payload.n_slots == meta.n_slots && size(payload.border) == (3, meta.n_slots, meta.nvars)) ||
+        throw(ArgumentError("Payload n_slots $(payload.n_slots) / border $(size(payload.border)) " *
+                            "≠ metadata (3, $(meta.n_slots), $(meta.nvars))"))
+    _has_spline_basis(secondary, :i) || throw(ArgumentError(
+        "secondary has no spline i-basis; it cannot be the secondary of this interface"))
+    s_scheme = _spline_coupling_scheme(secondary)
+    s_scheme === meta.scheme || throw(ArgumentError(
+        "secondary's coupling scheme :$s_scheme ≠ metadata scheme :$(meta.scheme)"))
+    gp = secondary.params
+    length(gp.vars) == meta.nvars || throw(ArgumentError(
+        "secondary has $(length(gp.vars)) variables, metadata $(meta.nvars)"))
+    gp.b_iDim == meta.b_iDim_s || throw(ArgumentError(
+        "secondary b_iDim $(gp.b_iDim) ≠ metadata b_iDim_s $(meta.b_iDim_s): not this interface's secondary"))
+    if meta.scheme === :per_mode
+        length(secondary.ibasis.data) ÷ meta.nvars == meta.n_modes || throw(ArgumentError(
+            "secondary has $(length(secondary.ibasis.data) ÷ meta.nvars) modes, metadata $(meta.n_modes)"))
+    else
+        gp.iDim + gp.patchOffsetL == meta.kDim_s || throw(ArgumentError(
+            "secondary wavenumber count $(gp.iDim + gp.patchOffsetL) ≠ metadata kDim_s " *
+            "$(meta.kDim_s): not this interface's secondary"))
+        (meta.scheme === :reused_2d || gp.b_kDim == meta.b_kDim) || throw(ArgumentError(
+            "secondary b_kDim $(gp.b_kDim) ≠ metadata b_kDim $(meta.b_kDim)"))
+    end
+    size(spectral) == size(secondary.spectral) || throw(ArgumentError(
+        "spectral array $(size(spectral)) ≠ the secondary's $(size(secondary.spectral))"))
+    sides = Tuple(free_sides)
+    all(s -> s in (:left, :right), sides) || throw(ArgumentError(
+        "free_sides must hold :left and/or :right, got $(free_sides)"))
+    allunique(sides) || throw(ArgumentError("free_sides has a repeated side: $(free_sides)"))
+    meta.secondary_side in sides || throw(ArgumentError(
+        "free_sides $(free_sides) must include this interface's side :$(meta.secondary_side)"))
+    return sides
+end
+
+"""
+    compute_free_border_payload!(payload, meta, secondary[, spectral];
+                                 free_sides = (meta.secondary_side,)) -> InterfacePayload
+
+In-place variant of [`compute_free_border_payload`](@ref): zeroes `payload.border` and writes
+the secondary's free-fit border trios into it. `payload` must have `meta`'s layout (as from
+`compute_interface_payload(meta, primary)` or a previous call).
+"""
+function compute_free_border_payload!(payload::InterfacePayload,
+                                      meta::PatchInterfaceMetadata,
+                                      secondary::SpringsteelGrid,
+                                      spectral::AbstractMatrix{Float64} = secondary.spectral;
+                                      free_sides = (meta.secondary_side,))
+    sides = _validate_free_border_call(payload, meta, secondary, spectral, free_sides)
+    border = payload.border
+    fill!(border, 0.0)
+    side = meta.secondary_side
+    nvars = meta.nvars
+    b_iDim = meta.b_iDim_s
+    cache = IdDict{CubicBSpline.Spline1D,Any}()
+    if meta.scheme === :per_mode
+        sdata = reshape(secondary.ibasis.data, :, nvars)
+        for v in 1:nvars, l in 1:meta.n_modes
+            sp = sdata[l, v]
+            _free_border_slot!(border, l, v, sp, spectral, (l - 1) * b_iDim + 1,
+                               sp.ahat, side, sides, cache)
+        end
+    elseif meta.scheme === :reused_2d
+        # payload column = registry slot + 1; k = 0 → slot 0, k → slots 2k (cos), 2k+1 (sin)
+        for v in 1:nvars
+            M = _wavenumber_ahat_matrix(secondary, v)
+            sp0 = secondary.ibasis.data[1, v]
+            _free_border_slot!(border, 1, v, sp0, spectral, 1, _slot_ahat(sp0, M, 0),
+                               side, sides, cache)
+            for k in 1:meta.kDim_couple
+                p = k * 2
+                spR = _wn_spline(secondary.ibasis, 2, v, k)
+                _free_border_slot!(border, p + 1, v, spR, spectral, (p - 1) * b_iDim + 1,
+                                   _slot_ahat(spR, M, p), side, sides, cache)
+                spI = _wn_spline(secondary.ibasis, 3, v, k)
+                _free_border_slot!(border, p + 2, v, spI, spectral, p * b_iDim + 1,
+                                   _slot_ahat(spI, M, p + 1), side, sides, cache)
+            end
+        end
+    else  # :reused_3d — per vertical level z_b: k = 0, then (cos, sin) of k = 1..kDim_couple
+        slots_per_z = 1 + 2 * meta.kDim_s
+        for v in 1:nvars
+            M = _wavenumber_ahat_matrix(secondary, v)
+            for z_b in 1:meta.b_kDim
+                base = (z_b - 1) * b_iDim * slots_per_z
+                zs = (z_b - 1) * slots_per_z
+                sp0 = secondary.ibasis.data[1, v]
+                _free_border_slot!(border, zs + 1, v, sp0, spectral, base + 1,
+                                   _slot_ahat(sp0, M, zs), side, sides, cache)
+                for k in 1:meta.kDim_couple
+                    p = (k - 1) * 2
+                    spR = _wn_spline(secondary.ibasis, 2, v, k)
+                    _free_border_slot!(border, zs + 2 + p, v, spR, spectral,
+                                       base + b_iDim + p * b_iDim + 1,
+                                       _slot_ahat(spR, M, zs + 1 + p), side, sides, cache)
+                    spI = _wn_spline(secondary.ibasis, 3, v, k)
+                    _free_border_slot!(border, zs + 3 + p, v, spI, spectral,
+                                       base + b_iDim + (p + 1) * b_iDim + 1,
+                                       _slot_ahat(spI, M, zs + 2 + p), side, sides, cache)
+                end
+            end
+        end
+    end
+    return payload
+end
+
+"""
+    compute_free_border_payload(meta, secondary[, spectral];
+                                free_sides = (meta.secondary_side,)) -> InterfacePayload
+
+The secondary's own **free-fit** border coefficients at the interface `meta`, in exactly the
+layout, slot order and normalisation of the parent's
+[`compute_interface_payload`](@ref)`(meta, primary)`: for every slot that payload fills, the
+three border coefficients (secondary basis, the values `apply_interface_payload!` writes into
+the R3X `ahat`) that the secondary's fit of its own B-vector would have if the R3X constraint
+on the interface side were removed. Slots the parent's payload leaves at zero (wavenumbers
+above `meta.kDim_couple` on the Fourier-azimuth grids) are zero here too.
+
+The free fit is the secondary's own spline of that slot (cells, quadrature, filter `l_q`,
+radial weight, per-wavenumber axis BC and ring-zero constraints, the BC and border data of
+the side that is not freed) with the freed side's BC replaced by R0; it is computed on the
+secondary's spline without building a new one. Only `secondary.spectral` (or `spectral`),
+the secondary's border data (the per-wavenumber registry, or each spline's `ahat` on the
+per-mode grids) and the splines' matrices are read: neither patch is modified.
+
+Because the R3X fit is affine in the border data, a payload blended elementwise,
+`(1 - a) .* P.border .+ a .* F.border` with `P` the parent's payload, gives on
+[`apply_interface_payload!`](@ref) the same blend of the pinned and the free fits; `a = 1`
+(feeding `F` back) reproduces the free fit.
+
+# Arguments
+- `meta::PatchInterfaceMetadata`: the interface (`iface.metadata`)
+- `secondary::SpringsteelGrid`: the interface's secondary patch (the whole patch grid, not a
+  tile)
+- `spectral`: the B-coefficients to fit, `secondary.spectral`'s shape; default
+  `secondary.spectral`. Pass the patch's B explicitly where `secondary.spectral` does not
+  hold it, e.g. after the three-argument tile `splineTransform!(shared, patch, tile)`, which
+  overwrites the patch's `spectral` with A-coefficients
+- `free_sides`: the sides whose R3X constraint is removed; must include
+  `meta.secondary_side`. Default: that side only, so a secondary with two interfaces keeps
+  the other side's current border data. Pass `(:left, :right)` to free both (then call once
+  per interface, with the same `free_sides`, for the two payloads of the joint free fit)
+
+Per variable: a spline whose interface side is not rank-3 (the payload does not constrain it)
+gets the border trio of its own fit. The positivity bound of `SAtransform_bounded!` is not
+applied (the free fit is the linear solve). Allocates; supported for every scheme of
+[`compute_interface_payload`](@ref) (`:per_mode`: R, RZ, RR, RiRk, RRR; `:reused_2d`: RL,
+SL; `:reused_3d`: RLZ, RLR, SLZ, SLR).
+
+# Example
+```julia
+itf = mg.mpg.interfaces[1]
+P = compute_interface_payload(itf.metadata, itf.primary)
+F = compute_free_border_payload(itf.metadata, itf.secondary)
+P.border .= (1 - a) .* P.border .+ a .* F.border      # relaxed border
+apply_interface_payload!(itf.metadata, itf.secondary, P)
+gridTransform!(itf.secondary)
+```
+
+See also: [`compute_free_border_payload!`](@ref), [`compute_interface_payload`](@ref),
+[`apply_interface_payload!`](@ref), [`lerp_payload!`](@ref)
+"""
+function compute_free_border_payload(meta::PatchInterfaceMetadata,
+                                     secondary::SpringsteelGrid,
+                                     spectral::AbstractMatrix{Float64} = secondary.spectral;
+                                     free_sides = (meta.secondary_side,))
+    payload = _allocate_payload(meta)
+    compute_free_border_payload!(payload, meta, secondary, spectral; free_sides = free_sides)
+    return payload
+end
+
 # ── Apply kernels (read payload.border, write secondary) ───────────────────
 #
 # Apply mirrors the legacy kernels exactly.  In particular, `spline.ahat` is
