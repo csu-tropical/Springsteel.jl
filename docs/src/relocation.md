@@ -4,15 +4,24 @@ CurrentModule = Springsteel
 
 # Grid Relocation
 
-Grid relocation shifts the origin of a cylindrical grid (`RL` or `RLZ`)
+Grid relocation shifts the origin of a cylindrical grid (`RL`, `RLZ` or `RLR`)
 to a new Cartesian center, reprojecting all spectral data onto the new
 coordinate system. The most common use case is **vortex tracking**:
 keep a hurricane's eye centred on the grid origin even as the storm
 translates through its environment.
 
 Relocation is available for 2D cylindrical (`RL`) and 3D cylindrical
-(`RLZ`) grids. Cartesian and spherical grids are not currently
-supported.
+(`RLZ`: Chebyshev vertical; `RLR`: cubic B-spline vertical) grids.
+Cartesian and spherical grids are not currently supported.
+
+On the 3D grids the shift is horizontal: every level of a new column is
+read from the same shifted source column. Each column's vertical
+coefficients are evaluated through the grid's own vertical basis (with
+its vertical BCs and, on `RLR`, its vertical `l_q` filter) and the
+result is refit by the grid's transform, so a field separable as
+`f(x, y)·g(z)` relocates to `f(x + Δx, y + Δy)·ĝ(z)`, where `ĝ` is `g`
+after one more vertical transform round trip; a zero shift returns,
+to rounding, one transform round trip of the grid.
 
 ## The idea
 
@@ -123,7 +132,8 @@ Zero (default) applies the OOB strategy sharply at `iMax`. A value of
 ## Per-radius fast path
 
 `relocate_grid` / `relocate_grid!` dispatch on a **per-radius fast
-path** that batches B-spline evaluations across each ring. For a 30×30
+path** that batches B-spline evaluations across each ring (RL, RLZ and
+RLR each have one). For a 30×30
 RL grid this is roughly 14× faster than the naive `evaluate_unstructured`
 dispatch; for RLZ the gap is wider because the Chebyshev column
 evaluation is reused across all points of a ring. Typical
@@ -134,9 +144,18 @@ The fast path runs for every boundary strategy except `:bc_respecting`,
 which requires the naive per-point path to handle BC-based
 extrapolation correctly.
 
+On `RLR` the fast path costs, per horizontal point, a Fourier sum over
+the vertical B-coefficients (`O(b_kDim · K)`, `K` wavenumber slots), one
+banded vertical solve and one evaluation at the vertical mish points,
+plus the batched radial spline evaluations (`O(b_kDim · (1 + 2K))` per
+point); scratch is allocated once per call. Measured single-threaded,
+including the refit: 0.18 s for a 20 × 12-level grid of 90,720 points,
+1.4 s for a 40 × 12-level grid of 354,240 points (the RLZ path takes
+0.28 s and 2.1 s on grids of the same size).
+
 ## Multi-patch grid relocation
 
-For a `SpringsteelMultiGrid` — a nest of `RL` / `RLZ` patches — call
+For a `SpringsteelMultiGrid` — a nest of `RL`, `RLZ` or `RLR` patches — call
 `relocate_grid!` on the container. The entire nest shifts as a unit,
 and the outer patch provides OOB lookup data to the inner patches when
 their remapped points cross what was previously the inner → outer
@@ -157,6 +176,18 @@ mg = createMultiGrid(Dict(
 relocate_grid!(mg, (2.5, 0.0); boundary=:azimuthal_mean)
 grid_center(mg)   # delegates to the innermost patch
 ```
+
+Patches that receive border data from a parent (the R3X children of a
+chain or an embedded nest, after `update_interface!` or
+`multiGridTransform!`) are read with that coupled border data, on the
+fast and the per-point paths alike: a zero-shift `relocate_grid!` of a
+coupled multigrid equals one transform round trip of every patch, to
+rounding. (Before 1.5.0 the children's coupled borders were read as
+zero, an error of 3–5 % of the field.) Relocate a child in place, or
+relocate the whole multigrid: the non-mutating `relocate_grid` of a
+child returns a fresh grid that is not part of the coupling, so its
+own refit applies the child's R3X BCs without the parent's border data
+and its values near those borders are wrong.
 
 When the multigrid is embedded in a still-larger outer environment
 grid, pass that outer grid in the configuration and the relocation

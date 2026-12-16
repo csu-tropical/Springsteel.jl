@@ -50,7 +50,8 @@ const _RLGrid = SpringsteelGrid{CylindricalGeometry, SplineBasisArray{2}, Fourie
 Return the `(r, λ)` physical gridpoint pairs for the 2-D cylindrical grid.
 
 Each radius has a different number of azimuthal grid points (ring size
-`4 + 4rᵢ` where `rᵢ = r + patchOffsetL`), so the result is a flat matrix of
+`4 + 4rᵢ` where `rᵢ = r + patchOffsetL`, or `min(4 + 4rᵢ, max_ring_points)` on a
+capped grid; each ring's `params.yDim`), so the result is a flat matrix of
 all `(r, λ)` pairs in physical-array order.
 
 # Returns
@@ -77,8 +78,7 @@ function getGridpoints(grid::_RLGrid)
     g = 1
     for r in 1:grid.params.iDim
         r_m = grid.ibasis.data[1, 1].mishPoints[r]
-        ri  = r + grid.params.patchOffsetL
-        lpoints = 4 + 4*ri
+        lpoints = grid.jbasis.data[r, 1].params.yDim
         for l in 1:lpoints
             l_m = grid.jbasis.data[r, 1].mishPoints[l]
             gridpoints[g, 1] = r_m
@@ -169,8 +169,7 @@ function spectralTransform(grid::_RLGrid, physical::Array{real}, spectral::Array
         # ── Fourier stage: transform each ring ──────────────────────────────
         i = 1
         for r in 1:grid.params.iDim
-            ri      = r + grid.params.patchOffsetL
-            lpoints = 4 + 4*ri
+            lpoints = grid.jbasis.data[r, 1].params.yDim
             for l in 1:lpoints
                 grid.jbasis.data[r, v].uMish[l] = physical[i, v, 1]
                 i += 1
@@ -204,7 +203,7 @@ function spectralTransform(grid::_RLGrid, physical::Array{real}, spectral::Array
             ispR.uMish .= 0.0
             ispI.uMish .= 0.0
             @inbounds for r in 1:grid.params.iDim
-                if k <= r + grid.params.patchOffsetL
+                if k <= grid.jbasis.data[r, v].params.kmax
                     rk = k + 1                                     # real part index in b
                     ik = grid.jbasis.data[r, v].params.bDim - k + 1  # imag part index
                     ispR.uMish[r] = grid.jbasis.data[r, v].b[rk]
@@ -350,7 +349,7 @@ function gridTransform(grid::_RLGrid, physical::Array{real}, spectral::Array{rea
             end
 
             @inbounds for r in 1:iDim
-                if k <= r + grid.params.patchOffsetL
+                if k <= grid.jbasis.data[r, v].params.kmax
                     rk = k + 1
                     ik = grid.jbasis.data[r, v].params.bDim - k + 1
                     grid.jbasis.data[r, v].b[rk] = ispR.uMish[r]
@@ -367,9 +366,8 @@ function gridTransform(grid::_RLGrid, physical::Array{real}, spectral::Array{rea
             FAtransform!(jring)
             FItransform!(jring)
 
-            ri      = r + grid.params.patchOffsetL
             l1 = l2 + 1
-            l2 = l1 + 3 + (4 * ri)   # l2 - l1 + 1 = lpoints = 4 + 4*ri
+            l2 = l1 + grid.jbasis.data[r, 1].params.yDim - 1   # l2 - l1 + 1 = the ring's lpoints
             copyto!(view(physical, l1:l2, v, 1), jring.uMish)
             # Reuse jring.uMish as scratch for the derivative writes — its prior
             # contents have just been copied out above.
@@ -387,7 +385,7 @@ function gridTransform(grid::_RLGrid, physical::Array{real}, spectral::Array{rea
         for k in 1:kDim
             p = k * 2
             @inbounds for r in 1:iDim
-                if k <= r + grid.params.patchOffsetL
+                if k <= grid.jbasis.data[r, v].params.kmax
                     rk = k + 1
                     ik = grid.jbasis.data[r, v].params.bDim - k + 1
                     grid.jbasis.data[r, v].b[rk] = spline_r[r, p]
@@ -402,9 +400,8 @@ function gridTransform(grid::_RLGrid, physical::Array{real}, spectral::Array{rea
             FAtransform!(jring)
             FItransform!(jring)
 
-            ri = r + grid.params.patchOffsetL
             l1 = l2 + 1
-            l2 = l1 + 3 + (4 * ri)
+            l2 = l1 + grid.jbasis.data[r, 1].params.yDim - 1
             copyto!(view(physical, l1:l2, v, 2), jring.uMish)
         end
 
@@ -415,7 +412,7 @@ function gridTransform(grid::_RLGrid, physical::Array{real}, spectral::Array{rea
         for k in 1:kDim
             p = k * 2
             @inbounds for r in 1:iDim
-                if k <= r + grid.params.patchOffsetL
+                if k <= grid.jbasis.data[r, v].params.kmax
                     rk = k + 1
                     ik = grid.jbasis.data[r, v].params.bDim - k + 1
                     grid.jbasis.data[r, v].b[rk] = spline_rr[r, p]
@@ -430,9 +427,8 @@ function gridTransform(grid::_RLGrid, physical::Array{real}, spectral::Array{rea
             FAtransform!(jring)
             FItransform!(jring)
 
-            ri = r + grid.params.patchOffsetL
             l1 = l2 + 1
-            l2 = l1 + 3 + (4 * ri)
+            l2 = l1 + grid.jbasis.data[r, 1].params.yDim - 1
             copyto!(view(physical, l1:l2, v, 3), jring.uMish)
         end
 
@@ -472,8 +468,7 @@ function getGridpoints(grid::_RLZGrid)
     gridpts = zeros(Float64, kDim * jDim, 3)
     g  = 1
     for r in 1:iDim
-        ri      = r + grid.params.patchOffsetL
-        lpoints = 4 + 4*ri
+        lpoints = grid.jbasis.data[r, 1].params.yDim
         r_m     = grid.ibasis.data[1, 1].mishPoints[r]
         for l in 1:lpoints
             l_m = grid.jbasis.data[r, 1].mishPoints[l]
@@ -551,7 +546,7 @@ function spectralTransform(grid::_RLZGrid, physical::Array{real}, spectral::Arra
     iDim    = grid.params.iDim
     b_iDim  = grid.params.b_iDim
 
-    tempcb  = _scratch(grid).tempcb   # cached: [b_kDim, 4 + 4*kDim_wn]
+    tempcb  = _scratch(grid).tempcb   # cached: [b_kDim, max ring lpoints]
     sf = grid.params.spline_filter
     sf_active = !isempty(sf)
     spline_scratch = sf_active ? Vector{Float64}(undef, iDim) : Float64[]
@@ -561,8 +556,7 @@ function spectralTransform(grid::_RLZGrid, physical::Array{real}, spectral::Arra
         i = 1
         kcol = grid.kbasis.data[v]
         for r in 1:iDim
-            ri      = r + grid.params.patchOffsetL
-            lpoints = 4 + 4*ri
+            lpoints = grid.jbasis.data[r, 1].params.yDim
             for l in 1:lpoints
                 @inbounds for z in 1:kDim
                     kcol.uMish[z] = physical[i, v, 1]
@@ -611,7 +605,7 @@ function spectralTransform(grid::_RLZGrid, physical::Array{real}, spectral::Arra
                 ispR.uMish .= 0.0
                 ispI.uMish .= 0.0
                 @inbounds for r in 1:iDim
-                    if k <= r + grid.params.patchOffsetL
+                    if k <= grid.jbasis.data[r, z_b].params.kmax
                         rk = k + 1
                         ik = grid.jbasis.data[r, z_b].params.bDim - k + 1
                         ispR.uMish[r] = grid.jbasis.data[r, z_b].b[rk]
@@ -793,7 +787,7 @@ function gridTransform(grid::_RLZGrid, physical::Array{real}, spectral::Array{re
                     end
 
                     @inbounds for r in 1:iDim
-                        if k <= r + grid.params.patchOffsetL
+                        if k <= grid.jbasis.data[r, z_b].params.kmax
                             rk = k + 1
                             ik = grid.jbasis.data[r, z_b].params.bDim - k + 1
                             grid.jbasis.data[r, z_b].b[rk] = splineBuffer[r, 2]
@@ -811,8 +805,7 @@ function gridTransform(grid::_RLZGrid, physical::Array{real}, spectral::Array{re
             # ── Fourier + Chebyshev inverse stage ─────────────────────────────
             zi = 1
             for r in 1:iDim
-                ri      = r + grid.params.patchOffsetL
-                lpoints = 4 + 4*ri
+                lpoints = grid.jbasis.data[r, 1].params.yDim
 
                 for dl in 0:2
                     # No mixed r/λ derivatives
@@ -1334,8 +1327,7 @@ function getGridpoints(grid::_RLRGrid)
     gridpts = zeros(Float64, kDim * jDim, 3)
     g  = 1
     for r in 1:iDim
-        ri      = r + grid.params.patchOffsetL
-        lpoints = 4 + 4*ri
+        lpoints = grid.jbasis.data[r, 1].params.yDim
         r_m     = grid.ibasis.data[1, 1].mishPoints[r]
         for l in 1:lpoints
             l_m = grid.jbasis.data[r, 1].mishPoints[l]
@@ -1374,7 +1366,7 @@ function spectralTransform(grid::_RLRGrid, physical::Array{real}, spectral::Arra
 
     # tempsb[z_b, l] holds the k-direction spline B-coefficients per (r, l)
     # for one r at a time, mirroring tempcb in the RLZ transform.
-    tempsb = zeros(Float64, b_kDim, 4 + 4 * kDim_wn)
+    tempsb = zeros(Float64, b_kDim, _cyl_max_ring_points(grid.params))
 
     for v in 1:size(spectral, 2)
         kspl = grid.kbasis.data[v]
@@ -1382,8 +1374,7 @@ function spectralTransform(grid::_RLRGrid, physical::Array{real}, spectral::Arra
         # ── k-direction Spline + Fourier stage ──────────────────────────────
         i = 1
         for r in 1:iDim
-            ri      = r + grid.params.patchOffsetL
-            lpoints = 4 + 4*ri
+            lpoints = grid.jbasis.data[r, 1].params.yDim
             for l in 1:lpoints
                 @inbounds for z in 1:kDim
                     kspl.uMish[z] = physical[i, v, 1]
@@ -1428,7 +1419,7 @@ function spectralTransform(grid::_RLRGrid, physical::Array{real}, spectral::Arra
                 ispR.uMish .= 0.0
                 ispI.uMish .= 0.0
                 @inbounds for r in 1:iDim
-                    if k <= r + grid.params.patchOffsetL
+                    if k <= grid.jbasis.data[r, z_b].params.kmax
                         rk = k + 1
                         ik = grid.jbasis.data[r, z_b].params.bDim - k + 1
                         ispR.uMish[r] = grid.jbasis.data[r, z_b].b[rk]
@@ -1473,7 +1464,7 @@ function gridTransform(grid::_RLRGrid, physical::Array{real}, spectral::Array{re
     b_iDim  = grid.params.b_iDim
 
     splineBuffer   = zeros(Float64, iDim, 3)
-    ringBuffer     = zeros(Float64, 4 + 4 * kDim_wn, b_kDim)
+    ringBuffer     = zeros(Float64, _cyl_max_ring_points(grid.params), b_kDim)
     spline_scratch = Vector{Float64}(undef, iDim)
     kspline_scratch = Vector{Float64}(undef, kDim)
 
@@ -1569,7 +1560,7 @@ function gridTransform(grid::_RLRGrid, physical::Array{real}, spectral::Array{re
                     end
 
                     @inbounds for r in 1:iDim
-                        if k <= r + grid.params.patchOffsetL
+                        if k <= grid.jbasis.data[r, z_b].params.kmax
                             rk = k + 1
                             ik = grid.jbasis.data[r, z_b].params.bDim - k + 1
                             grid.jbasis.data[r, z_b].b[rk] = splineBuffer[r, 2]
@@ -1586,8 +1577,7 @@ function gridTransform(grid::_RLRGrid, physical::Array{real}, spectral::Array{re
             # ── Fourier + k-Spline inverse stage ──────────────────────────────
             zi = 1
             for r in 1:iDim
-                ri      = r + grid.params.patchOffsetL
-                lpoints = 4 + 4*ri
+                lpoints = grid.jbasis.data[r, 1].params.yDim
 
                 for dl in 0:2
                     if dr > 0 && dl > 0

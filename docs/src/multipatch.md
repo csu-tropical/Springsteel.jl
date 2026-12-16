@@ -186,6 +186,54 @@ geometries, but when you're hand-building patches via
 making sure adjacent patches are correctly aligned. The factory will
 throw if `DX_primary / DX_secondary` isn't 1.0 or 2.0 within tolerance.
 
+### [Per-patch ring caps (stepped nests)](@id per-patch-ring-caps)
+
+On the Fourier-azimuth cylinders (RL, RLZ, RLR) the ring cap `max_ring_points` (see
+[Capped azimuthal rings](springsteel_grid.md)) may be given once for the whole multigrid or
+once per patch. Each patch applies its value to its own global ring index, so a patch whose
+first ring is already at or above its cap holds that many points on every ring. A chain of
+such annuli with the cap doubling outward is a **stepped nest**: the azimuthal spacing varies
+by at most about 2× inside an annulus and resets at each nest boundary, and the rings of one
+patch are conformal.
+
+```julia
+mg = createMultiGrid(Dict(
+    :topology           => :chain,
+    :geometry           => "RLR",
+    :boundaries         => [8.0, 16.0, 32.0, 64.0],     # DX 1, 2, 4 (inner patches finer)
+    :cells              => 8,
+    :kMin => 0.0, :kMax => 2.0, :num_cells_k => 2,
+    :max_ring_points    => [16, 32, 64],                # 0 in an entry = no cap for that patch
+    :capped_ring_layout => [:cell_stagger, :cell_stagger, :aligned],   # optional, per patch
+    :vars               => Dict("u" => 1),
+    :BCL                => Dict("u" => NaturalBC()),
+    :BCR                => Dict("u" => NaturalBC())))
+# patch k: every ring has max_ring_points[k] points and wavenumbers k ≤ N/4 - 1 = 3, 7, 15
+```
+
+At an interface the two sides then carry different top wavenumbers `K_p` (primary) and
+`K_s` (secondary). The coupling is defined for every pairing (chains, coarse-fine-coarse,
+embedded; caps increasing or decreasing outward; capped next to uncapped):
+
+- wavenumbers up to `min(K_p, K_s)` are coupled exactly as without a cap;
+- wavenumbers above `K_s` are not sent: the secondary has no ring to hold them, and it keeps
+  no border data for them, so its rings, [`evaluate_grid_points`](@ref), relocation and tiles
+  all see the same field;
+- wavenumbers in `K_p < k ≤ K_s` receive the primary's border, which is zero: the secondary's
+  field for those wavenumbers is held at zero (value, ∂r, ∂²r) at the interface. This is the
+  rule an uncapped chain has always applied to a finer outer secondary. Where it matters is a
+  secondary that carries more than its primary at the interface: a coarse-fine-coarse chain
+  with caps increasing outward (at the middle patch's inner edge), a cap that decreases
+  outward, or an uncapped patch next to a capped primary. Prefer the primary side to carry at
+  least as many wavenumbers as the secondary at each interface, which the stepped chain with
+  fine inner patches does.
+
+The multigrid therefore reproduces exactly (to rounding) any field each patch can hold whose
+wavenumbers above a primary's `K_p` vanish to third order at that primary's interface; the
+`capped_rings` test group checks this on RL, RLZ and RLR for all the pairings above, plus C²
+continuity of the coupled band across every interface. A scalar cap, and the same value
+given once per patch, are the existing grids bit for bit.
+
 ## Low-level factories
 
 If you need more control than `createMultiGrid` offers — for example
@@ -274,12 +322,43 @@ each of its tiles; for an ordinary patch this composition is the identity.
     was fixed for `RL` and `RLR` in v1.1; it is the failure mode to suspect first if a
     nested run diverges from its single-grid control while the single-tile case matches.
 
+### Relaxing a child's border: the free-fit payload
+
+Applying the parent's payload every step *resets* the child's border trio to the parent's.
+A driver that wants the child to keep part of its own border evolution instead can relax
+the trio toward the parent: [`compute_free_border_payload`](@ref) returns the child's own
+**free-fit** border coefficients `F` (the border trio its fit of its current B-vector would
+have with the interface's R3X constraint removed) in exactly the layout, slot order and
+normalisation of the parent's payload `P`, so the two can be blended elementwise and handed
+back through the usual path:
+
+```julia
+P = compute_interface_payload(meta, parent)       # on the parent's process
+F = compute_free_border_payload(meta, child)      # on the child's process
+P.border .= (1 - a) .* P.border .+ a .* F.border  # a = the child's own weight
+apply_interface_payload!(meta, child, P)
+gridTransform!(child)
+```
+
+The R3X fit is affine in the border data, so the blended payload gives
+`(1 - a) × (the pinned fit) + a × (the free fit)`; `a = 0` is the reset and `F` alone
+reproduces the free fit. The free fit uses every other parameter of the child's spline (the
+`l_q` filter, the radial weight, the per-wavenumber axis BCs and ring-zero constraints, the
+other side's BC and border data); `free_sides = (:left, :right)` frees both sides of a child
+with two interfaces. On the tiled path, pass the patch's B-coefficients as `spectral` when
+`child.spectral` no longer holds them (the three-argument `splineTransform!` overwrites it
+with A-coefficients). The three-argument `RLZ` (and `SL`, `SLZ`, `SLR`) tile
+`splineTransform!` does not reload a child's per-wavenumber border data, for any payload;
+the `RL` and `RLR` ones do.
+
 ```@docs
 lerp_payload!
 InterfacePayload
 PatchInterfaceMetadata
 compute_interface_payload
 compute_interface_payload!
+compute_free_border_payload
+compute_free_border_payload!
 apply_interface_payload!
 evaluate_grid_ipoints
 evaluate_grid_points

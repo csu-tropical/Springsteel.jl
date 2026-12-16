@@ -417,7 +417,7 @@ and the batched Cartesian `evaluate_unstructured` rewrite (see
   residual ~2 kB `multiGridTransform!` allocation from heterogeneous
   vector dispatch. Small but annoying.
 - **Non-cylindrical grid relocation** — `relocate_grid!` currently
-  supports `RL` and `RLZ` only. Cartesian and spherical relocations are
+  supports `RL`, `RLZ` and `RLR` only. Cartesian and spherical relocations are
   feasible via the same `evaluate_unstructured` machinery but would
   need a coordinate mapping layer and new boundary strategies.
 - **Precompute `SAtransform` application matrix** — a

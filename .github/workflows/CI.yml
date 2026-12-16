@@ -71,6 +71,7 @@ jobs:
           - thermodynamics
           - radial_weight
           - axis
+          - capped_rings
     steps:
       - uses: actions/checkout@v4
 
