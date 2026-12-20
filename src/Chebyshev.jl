@@ -635,6 +635,21 @@ function CIInttransform(column::Chebyshev1D, C0::real = 0.0)
 end
 
 
+# Apply an FFTW plan into a caller's buffer. An FFTW plan is bound to the memory alignment of
+# the arrays it was planned with; a caller's buffer is often a column view of a larger array
+# (e.g. `view(physical, :, v, 2)`), which for an odd length starts at an 8-byte offset and
+# makes FFTW throw "plan applied to output with wrong memory alignment". Such a buffer is
+# filled through the column's own (aligned) scratch vector; an aligned one directly, as before.
+function _mul_into!(out::AbstractVector, plan, src::AbstractVector, scratch::Vector)
+    if out isa StridedVector && stride(out, 1) == 1 && FFTW.alignment_of(out) == plan.oalign
+        mul!(out, plan, src)
+    else
+        mul!(scratch, plan, src)
+        copyto!(out, scratch)
+    end
+    return out
+end
+
 """
     CIxcoefficients(cp::ChebyshevParameters, a::Vector{Float64}, ax::Vector{Float64}) -> Vector{Float64}
 
@@ -718,7 +733,7 @@ end
 
 function CIxtransform(column::Chebyshev1D, ux::AbstractVector)
     CIxcoefficients(column.params, column.a, column.ax)
-    mul!(ux, column.fftPlan, column.ax)
+    _mul_into!(ux, column.fftPlan, column.ax, column._scratch_dct)
     return ux
 end
 
@@ -753,7 +768,7 @@ function CIxxtransform(column::Chebyshev1D, uxx::AbstractVector)
     CIxcoefficients(column.params, column.a, column.ax)
     copyto!(column._scratch_ax, column.ax)
     CIxcoefficients(column.params, column._scratch_ax, column.ax)
-    mul!(uxx, column.fftPlan, column.ax)
+    _mul_into!(uxx, column.fftPlan, column.ax, column._scratch_dct)
     return uxx
 end
 
