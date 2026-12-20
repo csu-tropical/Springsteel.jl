@@ -2547,9 +2547,11 @@ function set_boundary_values!(grid::RR_Grid, side::Symbol, var::String,
 
     for (idx, bc_phys) in enumerate([u0, u1, u2])
         scratch_j.uMish .= bc_phys
+        # The i-spline of mode l carries the j-spline's B-coefficient b_l (spectralTransform
+        # stores SBtransform output; gridTransform feeds it back as `b` before SA), so the
+        # border trio is the SB projection of the border profiles, not the SA output.
         CubicBSpline.SBtransform!(scratch_j)
-        CubicBSpline.SAtransform!(scratch_j)
-        bc_spectral[idx, :] .= scratch_j.a[1:b_jDim]
+        bc_spectral[idx, :] .= scratch_j.b[1:b_jDim]
     end
 
     # Set per-mode ahat on each i-spline
@@ -2586,9 +2588,11 @@ function set_boundary_values!(grid::RZ_Grid, side::Symbol, var::String,
     bc_spectral = zeros(3, b_kDim)
     for (idx, bc_phys) in enumerate([u0, u1, u2])
         cheb.uMish .= bc_phys
+        # The modes carry the Chebyshev B-coefficients (CBtransform output; gridTransform
+        # applies CAtransform after the i-evaluation), so the trio is taken from `b`. Up to
+        # v1.5.0 this used `a`, equal to the padded `b` only for R0/R0.
         Chebyshev.CBtransform!(cheb)
-        Chebyshev.CAtransform!(cheb)
-        bc_spectral[idx, :] .= cheb.a[1:b_kDim]
+        bc_spectral[idx, :] .= cheb.b[1:b_kDim]
     end
 
     # Set per-mode ahat on each i-spline
@@ -2605,7 +2609,7 @@ end
 Set inhomogeneous R3X boundary conditions on a 2D RiRk grid (Spline×Spline-in-k,
 i-dim only). Mirrors the RZ method, but the k-direction is a cubic B-spline, so
 the boundary arrays are transformed to k-spline spectral space with
-`SBtransform!`/`SAtransform!` rather than the Chebyshev transforms.
+`SBtransform!` (the B-coefficients the modes carry) rather than the Chebyshev transform.
 
 # Arguments
 - `grid`: 2D RiRk grid with R3X boundary condition on the i-dimension
@@ -2625,9 +2629,11 @@ function set_boundary_values!(grid::RiRk_Grid, side::Symbol, var::String,
     bc_spectral = zeros(3, b_kDim)
     for (idx, bc_phys) in enumerate([u0, u1, u2])
         kspl.uMish .= bc_phys
+        # The modes carry the k-spline's B-coefficients (SBtransform output; gridTransform
+        # feeds them back as `b` before SA), so the trio is the SB projection of the
+        # profiles. Up to v1.5.0 this used the SA output `a` (wrong space).
         CubicBSpline.SBtransform!(kspl)
-        CubicBSpline.SAtransform!(kspl)
-        bc_spectral[idx, :] .= kspl.a[1:b_kDim]
+        bc_spectral[idx, :] .= kspl.b[1:b_kDim]
     end
 
     # Set per-mode ahat on each i-spline
