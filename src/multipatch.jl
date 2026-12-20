@@ -2137,7 +2137,9 @@ function evaluate_grid_ipoints!(out::AbstractArray{Float64,3},
                 r1 = (z - 1) * b_iDim + 1
                 isp = grid.ibasis.data[z, v]
                 copyto!(isp.b, 1, grid.spectral, r1 + (v - 1) * size(grid.spectral, 1), b_iDim)
-                CubicBSpline.SAtransform!(isp)
+                # Bounded fits exactly where `gridTransform` bounds them: the i-leg on
+                # every pass, the k-leg on the value pass (bitwise SAtransform! unbounded).
+                CubicBSpline.SAtransform_bounded!(isp)
                 CubicBSpline.SItransform(isp.params, isp.a, xq,
                                          view(buf, :, z), dr)
             end
@@ -2146,7 +2148,8 @@ function evaluate_grid_ipoints!(out::AbstractArray{Float64,3},
                 @inbounds for z in 1:b_kDim
                     kcol.b[z] = buf[q, z]
                 end
-                CubicBSpline.SAtransform!(kcol)
+                dr == 0 ? CubicBSpline.SAtransform_bounded!(kcol) :
+                          CubicBSpline.SAtransform!(kcol)
                 z1 = (q - 1) * kDim + 1
                 z2 = z1 + kDim - 1
                 if dr == 0

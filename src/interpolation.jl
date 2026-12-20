@@ -1349,10 +1349,15 @@ end
 
 """Get a scratch Spline1D from kbasis.data, handling 2D and 3D storage."""
 function _get_kbasis_scratch(source::SpringsteelGrid, sv::Int)
-    if ndims(source.kbasis.data) == 3
+    nd = ndims(source.kbasis.data)
+    if nd == 3
         return source.kbasis.data[1, 1, sv]
-    else
+    elseif nd == 2
         return source.kbasis.data[1, sv]
+    else
+        # RiRk: one shared k-spline per variable (a Vector); `data[1, sv]` was a
+        # BoundsError for every variable but the first.
+        return source.kbasis.data[sv]
     end
 end
 
@@ -1779,7 +1784,8 @@ function _eval_single_kdim(source::SpringsteelGrid, coeffs::AbstractVector{Float
         for l in eachindex(coeffs)
             scratch.b[l] = coeffs[l]
         end
-        SAtransform!(scratch)
+        # A value evaluation: the k-leg positivity bound applies, as in `gridTransform`.
+        SAtransform_bounded!(scratch)
         return CubicBSpline.SItransform(scratch.params, scratch.a, z, 0)
     elseif source.kbasis isa ChebyshevBasisArray
         col = source.kbasis.data[sv]
@@ -1872,12 +1878,13 @@ function _eval_unstructured_2d_ik(source::SpringsteelGrid, pts::AbstractMatrix{F
     ibuf = zeros(Float64, npts, b_kDim)
     xi_pts = view(pts, :, 1)
 
-    # Step 1: one i-spline SAtransform per k-mode, batch-evaluated at all points
+    # Step 1: one i-spline SAtransform per k-mode, batch-evaluated at all points. Bounded
+    # as in the RiRk `gridTransform` (a no-op without a positivity bound, and on RZ).
     for z in 1:b_kDim
         r1 = (z - 1) * b_iDim + 1
         sp = source.ibasis.data[z, sv]
         sp.b .= view(source.spectral, r1:r1 + b_iDim - 1, sv)
-        SAtransform!(sp)
+        SAtransform_bounded!(sp)
         CubicBSpline.SItransform(sp.params, sp.a, xi_pts, view(ibuf, :, z))
     end
 

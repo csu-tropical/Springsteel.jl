@@ -1289,13 +1289,15 @@ function regularGridTransform(grid::_2DCartesianRiRk,
         ibuf = zeros(Float64, n_i, b_kDim)
         tmp  = zeros(Float64, n_k)
         for dr in 0:2
-            # Step 1: i-direction spline evaluation at i_pts for each k-mode
+            # Step 1: i-direction spline evaluation at i_pts for each k-mode.
+            # Bounded on every pass, exactly as `gridTransform` does (its i-leg SA does not
+            # depend on `dr`); without a positivity bound this is `SAtransform!` bitwise.
             for z in 1:b_kDim
                 r1 = (z - 1) * b_iDim + 1
                 r2 = r1 + b_iDim - 1
                 sp = grid.ibasis.data[z, v]
                 sp.b .= view(grid.spectral, r1:r2, v)
-                SAtransform!(sp)
+                SAtransform_bounded!(sp)
                 _spline_eval!(sp, i_vec, dr, view(ibuf, :, z))
             end
 
@@ -1309,7 +1311,9 @@ function regularGridTransform(grid::_2DCartesianRiRk,
                     for z in 1:b_kDim
                         scratch.b[z] = ibuf[xi, z]
                     end
-                    SAtransform!(scratch)
+                    # The k-leg bound applies to the VALUE pass (dr = 0, whose fit also
+                    # gives the ∂k and ∂²k slots), as in `gridTransform`.
+                    dr == 0 ? SAtransform_bounded!(scratch) : SAtransform!(scratch)
                     _spline_eval!(scratch, k_vec, dk, tmp)
                     flat = (xi - 1) * n_k + 1
                     physical[flat:flat + n_k - 1, v, slot] .= tmp
