@@ -218,8 +218,8 @@ _rn_relerr(A, B, v, s) = maximum(abs.(A[:, v, s] .- B[:, v, s])) / max(maximum(a
         @testset "R1T1X together with a pinned R3X i-border" begin
             # A nested child: p pinned on its right i-border (R3X) and on R1T1X at the
             # ground. The border trio of each k-mode is the k-projection (SB) of the
-            # border profiles u, ∂u/∂x, ∂²u/∂x² (see the comment in the PR: the
-            # `set_boundary_values!(::RiRk_Grid, ...)` helper is not used here).
+            # border profiles u, ∂u/∂x, ∂²u/∂x², set directly with set_ahat_r3x! (what
+            # `set_boundary_values!(::RiRk_Grid, ...)` does since 1.5.1).
             vars = Dict("p" => 1)
             gp = SpringsteelGridParameters(geometry = "RiRk", iMin = 0.0, iMax = 1.0, num_cells = 10,
                 kMin = 0.0, kMax = 2.0, num_cells_k = 16,
