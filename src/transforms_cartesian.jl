@@ -1248,6 +1248,107 @@ function getRegularGridpoints(grid::_2DCartesianRiRk)
     return pts
 end
 
+# ── R1T1X wall data off the mish (RiRk) ────────────────────────────────────
+#
+# `gridTransform!` installs column r's stored wall derivative `wall_du[r, v, side, dr+1]`
+# into the shared k-spline's `ahat` before that column's solve (dr = 0: the wall derivative
+# g; dr = 1, 2: the caller's ∂g/∂x, ∂²g/∂x² levels). Because `ahat` enters the SA solve
+# affinely, the native field is exactly f_hom + g_B(x_r) H_B(z) + g_T(x_r) H_T(z), with H_s
+# the fixed k-profile of a unit wall derivative. The wall data is only defined at the
+# mish columns x_r; an off-mish evaluator needs it at its own x. Each stored level is
+# extended by 4-point Lagrange interpolation through the i-mish points:
+#   - it returns the stored value exactly at a mish column (the weights are exactly 1 and
+#     0 there), so every off-mish evaluator reproduces `gridTransform!` at the mish;
+#   - it is exact for cubics, O(DX⁴) like the cubic B-spline representation itself, and
+#     needs no fit, so the contract of `set_wall_derivatives!` (raw values per column) is
+#     unchanged and levels 2/3 are used exactly as the caller stored them;
+#   - the stencil is the 4 nearest columns, one-sided at the patch ends (extrapolating over
+#     the half cell between the last mish column and the border), wrapped on a periodic i.
+# The evaluator writes the interpolated value into `ahat` before every solve, so its
+# output no longer depends on what the shared spline was left holding.
+
+# Whether variable `v` of a RiRk grid carries R1T1X wall data at the bottom / top: the
+# same test `gridTransform` applies. Both false (and nothing else runs) for every other BC
+# and for grids without `wall_du` storage.
+@inline function _rirk_wall_flags(grid::SpringsteelGrid, v::Int)
+    kb = grid.kbasis
+    (kb isa SplineBasisArray && !isempty(kb.wall_du)) || return (false, false)
+    kcol = kb.data[v]
+    return (haskey(kcol.params.BCL, "X1"), haskey(kcol.params.BCR, "X1"))
+end
+
+# Lagrange stencils (indices into the i-mish columns, and weights) for the points `xq`.
+function _rirk_wall_stencil(grid::SpringsteelGrid, xq::AbstractVector{Float64})
+    isp = grid.ibasis.data[1, 1]
+    xm  = isp.mishPoints
+    n   = length(xm)
+    periodic = haskey(isp.params.BCL, "PERIODIC")
+    L   = isp.params.xmax - isp.params.xmin
+    np  = min(4, n)
+    idx = Matrix{Int}(undef, np, length(xq))
+    w   = Matrix{Float64}(undef, np, length(xq))
+    xs  = Vector{Float64}(undef, np)
+    for (q, x) in enumerate(xq)
+        j = searchsortedlast(xm, x)                   # xm[j] <= x < xm[j+1], 0 <= j <= n
+        if periodic && n >= 4
+            for o in 1:4
+                m = j - 2 + o
+                shift = 0.0
+                while m < 1; m += n; shift -= L; end
+                while m > n; m -= n; shift += L; end
+                idx[o, q] = m
+                xs[o] = xm[m] + shift
+            end
+        else
+            s0 = clamp(j - 1, 1, n - np + 1)
+            for o in 1:np
+                idx[o, q] = s0 + o - 1
+                xs[o] = xm[s0 + o - 1]
+            end
+        end
+        for o in 1:np
+            l = 1.0
+            for m in 1:np
+                m == o && continue
+                l *= (x - xs[m]) / (xs[o] - xs[m])
+            end
+            w[o, q] = l
+        end
+    end
+    return idx, w
+end
+
+# Stored level `lev` (= dr + 1) of the wall data of variable `v` at `side` (1 bottom, 2 top),
+# interpolated to evaluation point `q`.
+@inline function _rirk_wall_value(wall_du::Array{Float64,4}, idx::Matrix{Int},
+                                  w::Matrix{Float64}, q::Int, v::Int, side::Int, lev::Int)
+    acc = 0.0
+    @inbounds for o in axes(idx, 1)
+        acc += w[o, q] * wall_du[idx[o, q], v, side, lev]
+    end
+    return acc
+end
+
+# Install the interpolated wall derivatives of pass `dr` at point `q` into the shared
+# k-spline before its solve (what `gridTransform` does with the stored column value).
+@inline function _rirk_install_wall!(kcol, grid::SpringsteelGrid, stencil, q::Int, v::Int,
+                                     dr::Int, xL::Bool, xR::Bool)
+    wall_du = grid.kbasis.wall_du
+    idx, w = stencil
+    xL && CubicBSpline.set_ahat_neumann!(kcol, _rirk_wall_value(wall_du, idx, w, q, v, 1, dr + 1), :left)
+    xR && CubicBSpline.set_ahat_neumann!(kcol, _rirk_wall_value(wall_du, idx, w, q, v, 2, dr + 1), :right)
+    return kcol
+end
+
+# The stencils for `xq`, or `nothing` when no variable of the grid carries R1T1X wall data.
+function _rirk_wall_stencil_if_needed(grid::SpringsteelGrid, xq::AbstractVector{Float64})
+    for v in 1:size(grid.spectral, 2)
+        xL, xR = _rirk_wall_flags(grid, v)
+        (xL || xR) && return _rirk_wall_stencil(grid, xq)
+    end
+    return nothing
+end
+
 """
     regularGridTransform(grid::_2DCartesianRiRk, i_pts, k_pts) -> Array{Float64}
     regularGridTransform(grid::_2DCartesianRiRk, gridpoints)   -> Array{Float64}
@@ -1284,10 +1385,13 @@ function regularGridTransform(grid::_2DCartesianRiRk,
     k_vec  = collect(Float64, k_pts)
 
     physical = zeros(Float64, n_i * n_k, nvars, 5)
+    # R1T1X wall data interpolated to i_pts (nothing when no variable has any)
+    stencil = _rirk_wall_stencil_if_needed(grid, i_vec)
 
     for v in 1:length(gp.vars)
         ibuf = zeros(Float64, n_i, b_kDim)
         tmp  = zeros(Float64, n_k)
+        xL, xR = _rirk_wall_flags(grid, v)
         for dr in 0:2
             # Step 1: i-direction spline evaluation at i_pts for each k-mode.
             # Bounded on every pass, exactly as `gridTransform` does (its i-leg SA does not
@@ -1311,6 +1415,8 @@ function regularGridTransform(grid::_2DCartesianRiRk,
                     for z in 1:b_kDim
                         scratch.b[z] = ibuf[xi, z]
                     end
+                    # R1T1X: this column's wall derivative, as `gridTransform` installs it
+                    (xL || xR) && _rirk_install_wall!(scratch, grid, stencil, xi, v, dr, xL, xR)
                     # The k-leg bound applies to the VALUE pass (dr = 0, whose fit also
                     # gives the ∂k and ∂²k slots), as in `gridTransform`.
                     dr == 0 ? SAtransform_bounded!(scratch) : SAtransform!(scratch)

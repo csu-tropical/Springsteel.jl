@@ -1888,12 +1888,17 @@ function _eval_unstructured_2d_ik(source::SpringsteelGrid, pts::AbstractMatrix{F
         CubicBSpline.SItransform(sp.params, sp.a, xi_pts, view(ibuf, :, z))
     end
 
-    # Step 2: per-point k-direction combination
+    # Step 2: per-point k-direction combination. RiRk with R1T1X: the wall derivative at
+    # each point's x is installed first, as `gridTransform` installs each column's.
+    xL, xR = _rirk_wall_flags(source, sv)
+    stencil = (xL || xR) ? _rirk_wall_stencil(source, xi_pts) : nothing
     k_coeffs = zeros(Float64, b_kDim)
     for n in 1:npts
         for z in 1:b_kDim
             k_coeffs[z] = ibuf[n, z]
         end
+        (xL || xR) && _rirk_install_wall!(_get_kbasis_scratch(source, sv), source, stencil,
+                                          n, sv, 0, xL, xR)
         result[n] = _eval_single_kdim(source, k_coeffs, sv, pts[n, 2])
     end
     return result
