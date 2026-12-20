@@ -541,12 +541,15 @@ end
 
 Convert A-coefficients to indefinite-integral A-coefficients via the Chebyshev recurrence.
 
-``a^{\\text{int}}_k = \\frac{\\Delta z}{4} \\cdot \\frac{a_{k-1} - a_{k+1}}{k-1}, \\quad k = 2 \\ldots N-1``
-``a^{\\text{int}}_N = \\frac{a_{N-1}}{N-1}``
-``a^{\\text{int}}_1 = C_0 - 2\\sum_{k=2}^{N} a^{\\text{int}}_k``
+In plain Chebyshev coefficients ``c_n`` of the column (``c_0 = a_1``, ``c_n = 2a_{n+1}`` for
+``0 < n < M``, ``c_M = a_N``, ``M = N - 1``; the first and last A-coefficients carry half
+weight), the integral has ``C_n = (\\kappa_n c_{n-1} - c_{n+1}) / (2n)`` (``\\kappa_1 = 2``,
+otherwise 1) up to ``n = M + 1``. The ``T_{M+1}`` term equals ``T_{M-1}`` at every
+Gauss–Lobatto node and is folded into ``C_{M-1}``, so the nodal values are those of the
+exact integral. The result is scaled by ``-\\Delta z / 2`` (``\\Delta z = z_{\\max} - z_{\\min}``)
+and written back in the same half-weight convention.
 
-where ``\\Delta z = z_{\\max} - z_{\\min}`` and `C0` is the optional constant of integration
-(value of the integral at the reference point).
+`C0` is the constant of integration: the value of the integral at ``z_{\\min}``.
 
 # Arguments
 - `cp::ChebyshevParameters`: Column parameters
@@ -560,18 +563,37 @@ See also: [`CIInttransform`](@ref)
 """
 function CIIntcoefficients(cp::ChebyshevParameters, a::Vector{real}, C0::real = 0.0)
 
-    # Calculate the integral coefficients using a recursive relationship
-    # C0 is an optional constant of integration
-    aInt = zeros(real,cp.zDim)
-    sum = 0.0
-    interval = -0.25 * (cp.zmax - cp.zmin)
-    for k = 2:(cp.zDim-1)
-        aInt[k] = interval * (a[k-1] - a[k+1]) / (k-1)
-        sum += aInt[k]
+    # Integral coefficients, worked in plain Chebyshev coefficients and written back in the
+    # DCT-I weights of CItransform (first and last coefficient at half weight). With
+    # M = zDim - 1: c_0 = a[1], c_n = 2a[n+1] (1 <= n < M), c_M = a[M+1]. Then
+    #   ∫ u dξ = Σ_{n=0}^{M+1} C_n T_n,  C_n = (κ_n c_{n-1} - c_{n+1}) / (2n),  n >= 1,
+    # with κ_1 = 2, κ_n = 1 otherwise, and c_{M+1} = c_{M+2} = 0. The degree-(M+1) term
+    # equals T_{M-1} at every Gauss-Lobatto node, so it is folded into C_{M-1}: the nodal
+    # values returned by CIInttransform are then those of the exact integral. C_0 is set
+    # so that the integral equals C0 at zmin (ξ = +1, where every T_n = 1). dz = scale·dξ.
+    # Up to v1.5.0 this routine gave the last coefficient full weight (in C_{M-1} and in
+    # the constant), dropped the factor `scale` on C_M and dropped C_{M+1}; it was exact
+    # only for columns with a[M] = a[M+1] = 0.
+    N = cp.zDim
+    M = N - 1
+    scale = -0.5 * (cp.zmax - cp.zmin)
+    c = zeros(real, N + 2)                      # c[n+1] = c_n, padded with c_{M+1}, c_{M+2}
+    c[1] = a[1]
+    for n = 1:(M-1)
+        c[n+1] = 2.0 * a[n+1]
     end
-    aInt[cp.zDim] = a[cp.zDim-1]/(cp.zDim-1)
-    sum += aInt[cp.zDim]
-    aInt[1] = C0 - (2.0 * sum)
+    c[N] = a[N]
+    C = zeros(real, M + 2)                      # C[n+1] = C_n, n = 0 .. M+1
+    for n = 1:(M+1)
+        C[n+1] = ((n == 1 ? 2.0 : 1.0) * c[n] - c[n+2]) / (2n)
+    end
+    C[M] += C[M+2]                              # T_{M+1} = T_{M-1} at the nodes
+    aInt = zeros(real, N)
+    for n = 1:(M-1)
+        aInt[n+1] = 0.5 * scale * C[n+1]
+    end
+    aInt[N] = scale * C[N]
+    aInt[1] = C0 - scale * sum(view(C, 2:N))
     return aInt
 end
 
@@ -612,14 +634,16 @@ function CIInttransform(column::Chebyshev1D, C0::real = 0.0)
     return uInt
 end
 
+
 """
     CIxcoefficients(cp::ChebyshevParameters, a::Vector{Float64}, ax::Vector{Float64}) -> Vector{Float64}
 
 Convert A-coefficients to first-derivative A-coefficients via the Chebyshev recurrence.
 
 The recurrence proceeds **backwards** from `k = zDim` to `k = 2`:
-``a'_{k-1} = 2(k-1) a_k + a'_{k+1}``
-then scaled by ``-1 / (0.5 \\cdot (z_{\\max} - z_{\\min}))`` to map from the reference
+``a'_{k-1} = 2(k-1) a_k + a'_{k+1}``, started from ``a'_N = 0`` and
+``a'_{N-1} = (N-1) a_N`` (``N = `` `zDim`; the last coefficient carries half weight in the
+DCT-I convention of [`CItransform`](@ref)), then scaled by ``-1 / (0.5 \\cdot (z_{\\max} - z_{\\min}))`` to map from the reference
 domain ``[-1,1]`` to the physical domain.
 
 **Mutates** `ax` in-place and also returns it.
@@ -636,10 +660,21 @@ See also: [`CIxtransform`](@ref), [`CIxxtransform`](@ref)
 """
 function CIxcoefficients(cp::ChebyshevParameters, a::Vector{real}, ax::Vector{real})
 
-    # Calculate the derivative coefficients using a recursive relationship
-    k = cp.zDim
-    ax[k-1] = (2.0 * (k-1) * a[k])
-    for k = (cp.zDim-1):-1:2
+    # Derivative coefficients by the backward recurrence. With M = zDim - 1, `a` holds
+    # u(ξ) = a[1] + 2 Σ_{k=2}^{M} a[k] T_{k-1}(ξ) + a[M+1] T_M(ξ) (the DCT-I weights of
+    # CItransform: the first AND last coefficients carry half weight). In plain Chebyshev
+    # coefficients c (c_0 = a[1], c_n = 2a[n+1] for 1 <= n < M, c_M = a[M+1]) the derivative
+    # du/dξ = Σ c'_n T_n has c'_M = 0, c'_{M-1} = 2M c_M and c'_{n-1} = c'_{n+1} + 2n c_n
+    # (halved for n = 1, the T_0 term). Written back in the same weights, ax[M+1] = 0 and
+    #   ax[M]   = M a[M+1]                       (the half-weight top coefficient)
+    #   ax[k-1] = 2(k-1) a[k] + ax[k+1],  k = M, ..., 2.
+    # Up to v1.5.0 the first line read 2M a[M+1]: the excess, a[M+1] T'_M(ξ), is zero at the
+    # interior Gauss-Lobatto nodes but M² |a[M+1]| at the two end levels, and its derivative
+    # (in CIxxtransform) is nonzero at every node.
+    N = cp.zDim
+    ax[N] = 0.0
+    ax[N-1] = (N-1) * a[N]
+    for k = (N-1):-1:2
         ax[k-1] = (2.0 * (k-1) * a[k]) + ax[k+1]
     end
     ax ./= (-0.5 * (cp.zmax - cp.zmin))
@@ -779,6 +814,9 @@ function dct_1st_derivative(Nbasis::Int64, physical_length::Float64)
             end
         end
     end
+    # Half weight on the last coefficient, as in dct_matrix (the first column, d T_0, is
+    # zero). Up to v1.5.0 the last column had full weight.
+    dct[:,Nbasis] *= 0.5
     return dct ./ (physical_length/4.0)
 end
 
@@ -812,6 +850,8 @@ function dct_2nd_derivative(Nbasis::Int64, physical_length::Float64)
             end
         end
     end
+    # Half weight on the last coefficient, as in dct_matrix (up to v1.5.0: full weight).
+    dct[:,Nbasis] *= 0.5
     return dct ./ (physical_length^2/8.0)
 end
 
@@ -860,6 +900,18 @@ function CItransform_matrix(column::Chebyshev1D, points::Vector{Float64}, deriva
             end
             if N > 1
                 M[i, N] = cos((N - 1) * t)
+            end
+
+        elseif derivative >= 1 && abs(ξ_raw) >= 1.0 - 1e-10
+            # End level: closed forms T'_n(±1) = (±1)^(n+1) n², T''_n(±1) = (±1)^n n²(n²-1)/3
+            # (the 1/sin(t), 1/sin³(t) forms below are singular there), same column weights.
+            derivative > 2 && throw(ArgumentError("Derivative order $derivative not supported (use 0, 1, or 2)"))
+            sgn = ξ_raw > 0 ? 1.0 : -1.0
+            for k = 2:N
+                m = k - 1
+                w = k == N ? 1.0 : 2.0
+                M[i, k] = derivative == 1 ? w * sgn^(m + 1) * m^2 / scale :
+                                            w * sgn^m * m^2 * (m^2 - 1) / 3 / scale^2
             end
 
         elseif derivative == 1
@@ -963,6 +1015,54 @@ function _bc_type(bc::Dict)::Symbol
     end
 end
 
+# The wall functionals of the DCT-I expansion u(ξ) = Σ_k w_k a_k T_{k-1}(ξ), w = (1, 2, …, 2, 1):
+#   value at ξ = ±1:  Σ_k w_k a_k (±1)^n,     slope at ξ = ±1:  Σ_k w_k a_k (±1)^(n+1) n²,
+# n = k - 1 (T_n(±1) = (±1)^n, T'_n(±1) = (±1)^(n+1) n²). BCB (zmin) is ξ = +1, BCT (zmax) ξ = -1.
+function _wall_functional(N::Int, bc::Symbol, side::Symbol)
+    s = side === :bottom ? 1.0 : -1.0
+    g = zeros(Float64, N)
+    for k in 1:N
+        n = k - 1
+        w = (k == 1 || k == N) ? 1.0 : 2.0
+        g[k] = bc === :R1T0 ? w * s^n : w * s^(n + 1) * n^2
+    end
+    return g
+end
+
+"""
+    _least_change_gammaBC(cp, bcb, bct) -> Matrix{Float64}
+
+`gammaBC` for a Chebyshev column with at least one Neumann (`R1T1`) wall: `a = b + gammaBC' b`
+is the admissible coefficient vector nearest to `b` in the discrete norm of the nodal values,
+
+    ‖u‖² = Σ''_j u_j² = M Σ_k w_k a_k²,   w = (1, 2, …, 2, 1),  M = zDim - 1
+
+(Σ'' halves the two end nodes; the equality is the DCT-I orthogonality relation). With the wall
+functionals stacked in `C` (one row per constrained wall, the TRUE value or slope of the
+represented polynomial, see `_wall_functional`) and `W = diag(w)`,
+
+    a = b - W⁻¹Cᵀ (C W⁻¹ Cᵀ)⁻¹ C b,
+
+the W-orthogonal projection onto `C a = 0`. Both walls are enforced jointly, whatever the
+combination. This is the norm in which the Dirichlet projections (`R1T0` alone, and
+`R1T0`/`R1T0`, whose two corrections are W-orthogonal) already are least-change, so the
+whole family is one rule. Up to v1.5.0 the Neumann walls used the Wang et al. (1993)
+global-coefficient correction against the slope with the last coefficient at full weight
+(not the slope of the polynomial), and the two-sided combinations added two non-orthogonal
+rank-1 corrections that enforced neither wall in general.
+"""
+function _least_change_gammaBC(cp::ChebyshevParameters, bcb::Symbol, bct::Symbol)
+    N = cp.zDim
+    rows = Vector{Vector{Float64}}()
+    bcb === :R0 || push!(rows, _wall_functional(N, bcb, :bottom))
+    bct === :R0 || push!(rows, _wall_functional(N, bct, :top))
+    C = permutedims(reduce(hcat, rows))                 # m × N
+    winv = [(k == 1 || k == N) ? 1.0 : 0.5 for k in 1:N]
+    D = winv .* permutedims(C)                         # W⁻¹ Cᵀ, N × m
+    P = D * ((C * D) \ C)                              # a - b = -P b
+    return -permutedims(P)                              # gammaBC with a = b + gammaBC' b
+end
+
 """
     calcGammaBC(cp::ChebyshevParameters) -> Union{Vector{Float64}, Matrix{Float64}}
 
@@ -970,15 +1070,13 @@ Compute the spectral BC correction term for `CAtransform`.
 
 Following the Ooyama (2002) nomenclature, returns:
 - A zero `Vector{Float64}` for `R0/R0` (Dirichlet at both ends — no correction needed)
-- A rank-1 `Vector{Float64}` or rank-1 `Matrix{Float64}` for simple Neumann (R1T0/R0, R0/R1T0)
-- A full `N×N` `Matrix{Float64}` for Neumann BCs using the Wang et al. (1993) global
-  coefficient method (R1T1, R0/R1T1, R1T1/R0, R1T1/R1T1)
-- Combined matrices for mixed-BC combinations
+- A rank-1 `Vector{Float64}` or `Matrix{Float64}` for a Dirichlet (`R1T0`) wall (R1T0/R0,
+  R0/R1T0), and their sum for R1T0/R1T0
+- For any combination with a Neumann (`R1T1`) wall, the joint least-change projection of
+  [`_least_change_gammaBC`](@ref) (`N×N`)
 
-Neumann BCs via the global method reference:
-> Wang, H., Lacroix, S., & Labrosse, G. (1993). *A Chebyshev collocation method for the
-> Navier–Stokes equations with application to double-diffusive convection*.
-> JCP **109**, 133. https://doi.org/10.1006/jcph.1993.1133
+Every combination is the least change of the nodal values (trapezoid-weighted discrete norm)
+that makes the represented polynomial satisfy each wall's condition exactly.
 
 # Returns
 - `Array{Float64}`: Vector or matrix depending on BC combination
@@ -1010,27 +1108,6 @@ function calcGammaBC(cp::ChebyshevParameters)
         gammaBC *= (-0.5 / (Ndim-1))
         return gammaBC
         
-    elseif (bcb == :R1T1) && (bct == :R0)
-        #R1T1 bottom
-        # Global coefficient method (Wang et al. 1993) for Neumann BCs
-        # https://doi.org/10.1006/jcph.1993.1133
-        scaleFactor = 0.0
-        gammaBC = zeros(Float64,Ndim,Ndim)
-        c = ones(Float64,Ndim)
-        c[1] *= 2.0
-        c[Ndim] *= 2.0
-        for i = 1:Ndim
-            n = i-1
-            scaleFactor += -(n * n) / (c[i] * (Ndim-1))
-        end
-        for i = 1:Ndim
-            n = i -1
-            for j = 1:Ndim
-                gammaBC[i,j] = n * n / (scaleFactor * c[j] * (Ndim-1))
-            end
-        end
-        return gammaBC
-    
     elseif (bcb == :R0) && (bct == :R1T0)
         gammaBC = ones(Float64,Ndim,Ndim)
         for i = 1:Ndim
@@ -1040,24 +1117,6 @@ function calcGammaBC(cp::ChebyshevParameters)
         end
         gammaBC[1,:] *= 0.5
         gammaBC[Ndim,:] *= 0.5
-        return gammaBC
-        
-    elseif (bcb == :R0) && (bct == :R1T1)
-        scaleFactor = 0.0
-        gammaBC = zeros(Float64,Ndim,Ndim)
-        c = ones(Float64,Ndim)
-        c[1] *= 2.0
-        c[Ndim] *= 2.0
-        for i = 1:Ndim
-            n = i-1
-            scaleFactor += -(n * n) * (-1.0)^n * (-1.0)^(n+1) / (c[i] * (Ndim-1))
-        end
-        for i = 1:Ndim
-            n = i -1
-            for j = 1:Ndim
-                gammaBC[i,j] = (-1.0)^(j+1) * (-1.0)^(n+1) * n * n / (scaleFactor * c[j] * (Ndim-1))
-            end
-        end
         return gammaBC
         
     elseif (bcb == :R1T0) && (bct == :R1T0)
@@ -1079,97 +1138,10 @@ function calcGammaBC(cp::ChebyshevParameters)
         end
         return gammaBC  
         
-    elseif (bcb == :R1T1) && (bct == :R1T1)
-        scaleFactor = 0.0
-        gammaBCB = zeros(Float64,Ndim,Ndim)
-        c = ones(Float64,Ndim)
-        c[1] *= 2.0
-        c[Ndim] *= 2.0
-        for i = 1:Ndim
-            n = i-1
-            scaleFactor += -(n * n) / (c[i] * (Ndim-1))
-        end
-        for i = 1:Ndim
-            n = i -1
-            for j = 1:Ndim
-                gammaBCB[i,j] = n * n / (scaleFactor * c[j] * (Ndim-1))
-            end
-        end
-        
-        scaleFactor = 0.0
-        gammaBCT = zeros(Float64,Ndim,Ndim)
-        for i = 1:Ndim
-            n = i-1
-            scaleFactor += -(n * n) * (-1.0)^n * (-1.0)^(n+1) / (c[i] * (Ndim-1))
-        end
-        for i = 1:Ndim
-            n = i -1
-            for j = 1:Ndim
-                gammaBCT[i,j] = (-1.0)^(j+1) * (-1.0)^(n+1) * n * n / (scaleFactor * c[j] * (Ndim-1))
-            end
-        end
-
-        gammaBC = zeros(Float64,Ndim,Ndim)
-        gammaBC .= gammaBCB + gammaBCT
-        return gammaBC
-    
-    elseif (bcb == :R1T0) && (bct == :R1T1)
-        c = ones(Float64,Ndim)
-        c[1] *= 2.0
-        c[Ndim] *= 2.0
-        scaleFactor = 0.0
-        gammaBCT = zeros(Float64,Ndim,Ndim)
-        for i = 1:Ndim
-            n = i-1
-            scaleFactor += -(n * n) * (-1.0)^n * (-1.0)^(n+1) / (c[i] * (Ndim-1))
-        end
-        for i = 1:Ndim
-            n = i -1
-            for j = 1:Ndim
-                gammaBCT[i,j] = (-1.0)^(j+1) * (-1.0)^(n+1) * n * n / (scaleFactor * c[j] * (Ndim-1))
-            end
-        end
-        
-        gammaBCB = ones(Float64,Ndim)
-        gammaBCB[2:Ndim-1] *= 2.0
-        gammaBCB *= (-0.5 / (Ndim-1))
-
-        gammaBC = zeros(Float64,Ndim,Ndim)
-        gammaBC .= gammaBCB .+ gammaBCT
-        return gammaBC
-
-    elseif (bcb == :R1T1) && (bct == :R1T0)
-        c = ones(Float64,Ndim)
-        c[1] *= 2.0
-        c[Ndim] *= 2.0
-        scaleFactor = 0.0
-        gammaBCB = zeros(Float64,Ndim,Ndim)
-        c = ones(Float64,Ndim)
-        c[1] *= 2.0
-        c[Ndim] *= 2.0
-        for i = 1:Ndim
-            n = i-1
-            scaleFactor += -(n * n) / (c[i] * (Ndim-1))
-        end
-        for i = 1:Ndim
-            n = i -1
-            for j = 1:Ndim
-                gammaBCB[i,j] = n * n / (scaleFactor * c[j] * (Ndim-1))
-            end
-        end
-
-        gammaBCT = ones(Float64,Ndim,Ndim)
-        for i = 1:Ndim
-            for j = 1:Ndim
-                gammaBCT[i,j] *= -1.0* (-1.0)^(i-1) * (-1.0)^(j-1) / (Ndim-1)
-            end
-        end
-        gammaBCT[1,:] *= 0.5
-        gammaBCT[Ndim,:] *= 0.5
-
-        gammaBC = zeros(Float64,Ndim,Ndim)
-        gammaBC .= gammaBCB .+ gammaBCT
-        return gammaBC
+    elseif bcb in (:R0, :R1T0, :R1T1) && bct in (:R0, :R1T0, :R1T1)
+        # Any combination with a Neumann (R1T1) wall: the least-change projection onto the
+        # wall conditions, see `_least_change_gammaBC`.
+        return _least_change_gammaBC(cp, bcb, bct)
     else
         bcs = "$(cp.BCB), $(cp.BCT)"
         throw(DomainError(bcs, "Chebyshev boundary condition combination not implemented"))

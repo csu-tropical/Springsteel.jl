@@ -1078,7 +1078,24 @@ function _cheb_eval_pts!(column::Chebyshev1D, z_pts::AbstractVector{Float64},
     nothing
 end
 
-# First z-derivative: df/dz = (df/dt) / (-scale * sin(t))
+# d^order f/dξ^order at ξ = s = ±1 of the DCT-I expansion held in `a` (first and last
+# coefficient at half weight), from T'_n(±1) = (±1)^(n+1) n² and
+# T''_n(±1) = (±1)^n n²(n²-1)/3.
+function _cheb_endpoint_deriv(a::AbstractVector{Float64}, N::Int, s::Float64, order::Int)
+    acc = 0.0
+    for k in 2:N
+        n = k - 1
+        w = k == N ? 1.0 : 2.0
+        if order == 1
+            acc += w * a[k] * s^(n + 1) * n^2
+        else
+            acc += w * a[k] * s^n * n^2 * (n^2 - 1) / 3
+        end
+    end
+    return acc
+end
+
+# First z-derivative: df/dz = (df/dt) / (-scale * sin(t)); closed form at the end levels.
 function _cheb_dz_pts!(column::Chebyshev1D, z_pts::AbstractVector{Float64},
                        dfz::AbstractVector{Float64})
     cp     = column.params
@@ -1087,8 +1104,13 @@ function _cheb_dz_pts!(column::Chebyshev1D, z_pts::AbstractVector{Float64},
     scale  = -0.5 * (cp.zmax - cp.zmin)
     offset =  0.5 * (cp.zmin + cp.zmax)
     for i in eachindex(z_pts)
-        ξ    = clamp((z_pts[i] - offset) / scale, -1.0 + 1e-10, 1.0 - 1e-10)
-        t    = acos(ξ)
+        ξr   = (z_pts[i] - offset) / scale
+        if abs(ξr) >= 1.0 - 1e-10
+            # At an end level 1/sin(t) is singular: use T'_n(±1) = (±1)^(n+1) n² exactly.
+            dfz[i] = _cheb_endpoint_deriv(a, N, ξr > 0 ? 1.0 : -1.0, 1) / scale
+            continue
+        end
+        t    = acos(ξr)
         st   = sin(t)
         dfdt = 0.0
         for k in 2:(N - 1)
@@ -1109,8 +1131,14 @@ function _cheb_dzz_pts!(column::Chebyshev1D, z_pts::AbstractVector{Float64},
     scale  = -0.5 * (cp.zmax - cp.zmin)
     offset =  0.5 * (cp.zmin + cp.zmax)
     for i in eachindex(z_pts)
-        ξ      = clamp((z_pts[i] - offset) / scale, -1.0 + 1e-10, 1.0 - 1e-10)
-        t      = acos(ξ)
+        ξr     = (z_pts[i] - offset) / scale
+        if abs(ξr) >= 1.0 - 1e-10
+            # At an end level use T''_n(±1) = (±1)^n n²(n²-1)/3 exactly (the 1/sin³(t) form
+            # loses ~1e-4 relative there).
+            d2fz[i] = _cheb_endpoint_deriv(a, N, ξr > 0 ? 1.0 : -1.0, 2) / scale^2
+            continue
+        end
+        t      = acos(ξr)
         st     = sin(t);  ct = cos(t)
         dfdt   = 0.0;  d2fdt2 = 0.0
         for k in 2:(N - 1)

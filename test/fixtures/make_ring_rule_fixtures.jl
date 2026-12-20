@@ -10,6 +10,11 @@
 # deliberate change to the default cylindrical transforms has been reviewed. (The script uses
 # only API that exists at 985ee43; run it against a detached worktree of that commit.)
 #
+# Amended once, at 1.5.1 (reviewed, deliberate change of the Chebyshev end-level derivatives in
+# the regular-grid output): the RLZ case's `regular_bits` and the 83 `regular_sample` entries
+# that are z-derivatives at z = kMin, kMax were replaced by that version's values; every other
+# entry was recomputed and found bitwise identical. The file's `amended` key records it.
+#
 # Every case fills the physical array with the same deterministic multi-wavenumber field,
 # runs spectralTransform! then gridTransform! (and, where noted, the tile pipeline and the
 # regular-grid output). The fixture stores
