@@ -25,6 +25,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the interface payloads were already right. Grids without a registry entry (every
   unpinned grid) are bitwise unchanged. New test file `regular_grid_border.jl` (group
   `multipatch`).
+- **Output only: the RiRk off-mish evaluators ignored positivity bounds.** `gridTransform!` on
+  RiRk fits the i-leg with `SAtransform_bounded!` on every derivative pass and the k-leg on the
+  value pass; `regularGridTransform`, `evaluate_grid_ipoints!` (the two-way nesting feedback
+  primitive) and `evaluate_unstructured` used the unbounded `SAtransform!`. On a variable with a
+  positivity bound their output went negative where the model state is non-negative (a narrow
+  rain shaft: minimum -3.1e-2 against 0, up to 36% of the peak different, on most points of the
+  grid). They now bound exactly where `gridTransform!` does and reproduce it at the mish in
+  every slot. Unbounded variables are bitwise unchanged.
+- **Output only: R1T1X wall data in the RiRk off-mish evaluators.** `gridTransform!` installs
+  each column's stored wall derivative (`wall_du`, set by `set_wall_derivatives!`) into the
+  shared k-spline's `ahat` before that column's solve. `regularGridTransform`,
+  `evaluate_grid_ipoints!` and `evaluate_unstructured` did not: every output column was solved
+  with whatever `ahat` the shared spline last held, so near an R1T1X wall their output was wrong
+  (at the wall, the value off by up to 22% of its maximum and the vertical derivative by 7x)
+  and depended on what had been transformed before. They now install the stored wall data
+  interpolated to the evaluation point's x by 4-point Lagrange interpolation through the
+  i-mish columns (each stored level separately, so the caller's x-derivative levels are used
+  as stored; one-sided at the patch ends, wrapped on a periodic i). The interpolant returns the
+  stored value at a mish column, so the evaluators reproduce `gridTransform!` there in every
+  slot; between columns the error is that of the native field (O(DX^4) for the wall data
+  itself). `gridTransform!` and `set_wall_derivatives!` are unchanged; grids and variables
+  without R1T1X wall data are bitwise unchanged.
+- **`evaluate_unstructured` on RiRk threw a `BoundsError` for every variable but the first**
+  (the k scratch spline was indexed `[1, v]` on the one-dimensional RiRk k-basis).
+- **`interpolate_to_grid` (and `interpolate_to_grid!`) from RiRk to RiRk threw a
+  `MethodError`**: the same-geometry (i, k) path assumed a Chebyshev k. A spline k now goes
+  through `evaluate_unstructured` on the target's mish points; RZ is unchanged.
+- New test file `regular_grid_rirk_native.jl` (group `multipatch`) for the four RiRk items above.
 
 ## [1.5.0] - 2026-12-13
 
