@@ -968,9 +968,16 @@ function regularGridTransform(grid::_RLGrid, r_pts::AbstractVector{Float64}, λ_
         ak_r  = zeros(Float64, n_r, 2 * kDim + 1)
         ak_rr = zeros(Float64, n_r, 2 * kDim + 1)
 
+        # Multi-patch coupling: each wavenumber's R3X border trio lives in the registry
+        # (the radial splines are shared across wavenumbers); load it into the spline
+        # before each solve, as gridTransform(_RLGrid) does. `nothing` (no registry
+        # entry: an unpinned grid) leaves the splines' own ahat, as before.
+        M = _wavenumber_ahat_matrix(grid, v)
+
         # Wavenumber 0 — RL spectral layout: b[1:b_iDim]
         sp0 = grid.ibasis.data[1, v]
         sp0.b .= view(grid.spectral, 1:b_iDim, v)
+        _load_slot_ahat!(sp0, M, 0)
         SAtransform!(sp0)
         SItransform(sp0,   r_vec, view(ak,    :, 1))
         SIxtransform(sp0,  r_vec, view(ak_r,  :, 1))
@@ -984,6 +991,7 @@ function regularGridTransform(grid::_RLGrid, r_pts::AbstractVector{Float64}, λ_
 
             spc = _wn_spline(grid.ibasis, 2, v, k)
             spc.b .= view(grid.spectral, p1c:p2c, v)
+            _load_slot_ahat!(spc, M, p)
             SAtransform!(spc)
             SItransform(spc,   r_vec, view(ak,    :, 2k))
             SIxtransform(spc,  r_vec, view(ak_r,  :, 2k))
@@ -991,6 +999,7 @@ function regularGridTransform(grid::_RLGrid, r_pts::AbstractVector{Float64}, λ_
 
             sps = _wn_spline(grid.ibasis, 3, v, k)
             sps.b .= view(grid.spectral, p1s:p2s, v)
+            _load_slot_ahat!(sps, M, p + 1)
             SAtransform!(sps)
             SItransform(sps,   r_vec, view(ak,    :, 2k + 1))
             SIxtransform(sps,  r_vec, view(ak_r,  :, 2k + 1))
@@ -1205,7 +1214,11 @@ function regularGridTransform(grid::_RLZGrid, r_pts::AbstractVector{Float64},
 
     physical = zeros(Float64, n_r * n_λ * n_z, nvars, 7)
 
+    slots_per_z = 1 + 2 * kDim_wn   # registry slots per vertical level (see gridTransform)
+
     for v in 1:length(gp.vars)
+        # Per-wavenumber R3X border trios of a coupled patch (`nothing`: unpinned grid)
+        M = _wavenumber_ahat_matrix(grid, v)
         for dr in 0:2
             # ── Step 1: radial spline evaluation at r_pts ────────────────────
             # spline_vals[r_out, z_b, k_slot]: k_slot=1→k=0, 2k→cos k, 2k+1→sin k
@@ -1214,9 +1227,11 @@ function regularGridTransform(grid::_RLZGrid, r_pts::AbstractVector{Float64},
             for z_b in 1:b_kDim
                 r1 = (z_b - 1) * b_iDim * (1 + kDim_wn * 2) + 1
                 r2 = r1 + b_iDim - 1
+                z_slot_base = (z_b - 1) * slots_per_z
 
                 sp0 = grid.ibasis.data[1, v]
                 sp0.b .= view(grid.spectral, r1:r2, v)
+                _load_slot_ahat!(sp0, M, z_slot_base + 0)
                 SAtransform!(sp0)
                 if dr == 0; SItransform(sp0,   r_vec, view(spline_vals, :, z_b, 1))
                 elseif dr == 1; SIxtransform(sp0,  r_vec, view(spline_vals, :, z_b, 1))
@@ -1227,6 +1242,7 @@ function regularGridTransform(grid::_RLZGrid, r_pts::AbstractVector{Float64},
                     p1 = r2 + 1 + p * b_iDim;  p2 = p1 + b_iDim - 1
                     spc = _wn_spline(grid.ibasis, 2, v, k)
                     spc.b .= view(grid.spectral, p1:p2, v)
+                    _load_slot_ahat!(spc, M, z_slot_base + 1 + p)
                     SAtransform!(spc)
                     if dr == 0; SItransform(spc,   r_vec, view(spline_vals, :, z_b, 2k))
                     elseif dr == 1; SIxtransform(spc,  r_vec, view(spline_vals, :, z_b, 2k))
@@ -1235,6 +1251,7 @@ function regularGridTransform(grid::_RLZGrid, r_pts::AbstractVector{Float64},
                     p1 = p2 + 1;  p2 = p1 + b_iDim - 1
                     sps = _wn_spline(grid.ibasis, 3, v, k)
                     sps.b .= view(grid.spectral, p1:p2, v)
+                    _load_slot_ahat!(sps, M, z_slot_base + 2 + p)
                     SAtransform!(sps)
                     if dr == 0; SItransform(sps,   r_vec, view(spline_vals, :, z_b, 2k + 1))
                     elseif dr == 1; SIxtransform(sps,  r_vec, view(spline_vals, :, z_b, 2k + 1))
@@ -1682,15 +1699,21 @@ function regularGridTransform(grid::_RLRGrid, r_pts::AbstractVector{Float64},
 
     physical = zeros(Float64, n_r * n_λ * n_z, nvars, 7)
 
+    slots_per_z = 1 + 2 * kDim_wn   # registry slots per vertical level (see gridTransform)
+
     for v in 1:length(gp.vars)
+        # Per-wavenumber R3X border trios of a coupled patch (`nothing`: unpinned grid)
+        M = _wavenumber_ahat_matrix(grid, v)
         for dr in 0:2
             spline_vals = zeros(Float64, n_r, b_kDim, n_kslots)
             for z_b in 1:b_kDim
                 r1 = (z_b - 1) * b_iDim * (1 + kDim_wn * 2) + 1
                 r2 = r1 + b_iDim - 1
+                z_slot_base = (z_b - 1) * slots_per_z
 
                 sp0 = grid.ibasis.data[1, v]
                 sp0.b .= view(grid.spectral, r1:r2, v)
+                _load_slot_ahat!(sp0, M, z_slot_base + 0)
                 SAtransform!(sp0)
                 if dr == 0; SItransform(sp0,   r_vec, view(spline_vals, :, z_b, 1))
                 elseif dr == 1; SIxtransform(sp0,  r_vec, view(spline_vals, :, z_b, 1))
@@ -1701,6 +1724,7 @@ function regularGridTransform(grid::_RLRGrid, r_pts::AbstractVector{Float64},
                     p1 = r2 + 1 + p * b_iDim;  p2 = p1 + b_iDim - 1
                     spc = _wn_spline(grid.ibasis, 2, v, k)
                     spc.b .= view(grid.spectral, p1:p2, v)
+                    _load_slot_ahat!(spc, M, z_slot_base + 1 + p)
                     SAtransform!(spc)
                     if dr == 0; SItransform(spc,   r_vec, view(spline_vals, :, z_b, 2k))
                     elseif dr == 1; SIxtransform(spc,  r_vec, view(spline_vals, :, z_b, 2k))
@@ -1709,6 +1733,7 @@ function regularGridTransform(grid::_RLRGrid, r_pts::AbstractVector{Float64},
                     p1 = p2 + 1;  p2 = p1 + b_iDim - 1
                     sps = _wn_spline(grid.ibasis, 3, v, k)
                     sps.b .= view(grid.spectral, p1:p2, v)
+                    _load_slot_ahat!(sps, M, z_slot_base + 2 + p)
                     SAtransform!(sps)
                     if dr == 0; SItransform(sps,   r_vec, view(spline_vals, :, z_b, 2k + 1))
                     elseif dr == 1; SIxtransform(sps,  r_vec, view(spline_vals, :, z_b, 2k + 1))

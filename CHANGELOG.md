@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Output only: `regularGridTransform` of a coupled (R3X-pinned) patch on RL, RLZ, RLR, SL,
+  SLZ, SLR ignored each wavenumber's border coefficients.** These grids solve every
+  wavenumber (and every vertical level) of a variable on the same few radial splines, so a
+  child patch keeps each wavenumber's border trio in the per-wavenumber registry, and
+  `gridTransform!`, `evaluate_unstructured` and `evaluate_grid_points` load that slot into the
+  spline before each solve. `regularGridTransform` did not: every wavenumber was solved with
+  whatever `ahat` the shared spline last held, so the regular-grid output of a nested child
+  was wrong within a few cells of its pinned border (on a 2:1 RL nest the wavenumber-2
+  amplitude at the child's border radius came out 0 against 0.268; values off by up to 0.47
+  at the border, 0.02 three cells in). It now loads the registry slot exactly as
+  `gridTransform!` does, and agrees with `evaluate_unstructured` / `evaluate_grid_points` to
+  rounding in every output slot. Only the regular-grid output changes, including the
+  regular-grid files of `write_grid` and `write_netcdf`: the model state, `gridTransform!`
+  and the interface payloads were already right. Grids without a registry entry (every
+  unpinned grid) are bitwise unchanged. New test file `regular_grid_border.jl` (group
+  `multipatch`).
+
 ## [1.5.0] - 2026-12-13
 
 ### Added
