@@ -279,4 +279,31 @@ _rn_relerr(A, B, v, s) = maximum(abs.(A[:, v, s] .- B[:, v, s])) / max(maximum(a
             @test abs(reg2[1, 1, 4] - reg2[4, 1, 4]) < 1e-12
         end
     end
+
+    @testset "interpolate_to_grid: RiRk -> RiRk" begin
+        # Used to throw a MethodError (the same-geometry 2-D (i, k) path assumed a Chebyshev k).
+        F(x, z) = (1 + x) * (exp(-2z) + 0.3z^2)
+        mk(n, imax) = createGrid(SpringsteelGridParameters(geometry = "RiRk", iMin = 0.0, iMax = imax,
+            num_cells = n, kMin = 0.0, kMax = 2.0, num_cells_k = 2n,
+            BCL = Dict("default" => _RN_CB.R0), BCR = Dict("default" => _RN_CB.R0),
+            BCB = Dict("default" => _RN_CB.R0), BCT = Dict("default" => _RN_CB.R0),
+            vars = Dict("u" => 1, "v" => 2)))
+        s = mk(12, 1.0)
+        ps = getGridpoints(s)
+        s.physical[:, 1, 1] .= F.(ps[:, 1], ps[:, 2]); s.physical[:, 2, 1] .= 2.0
+        spectralTransform!(s)
+        t = mk(9, 1.0)
+        pt = getGridpoints(t)
+        r = interpolate_to_grid(s, t)
+        @test r == evaluate_unstructured(s, pt)
+        @test maximum(abs.(r[:, 1] .- F.(pt[:, 1], pt[:, 2]))) < 1e-3
+        @test maximum(abs.(r[:, 2] .- 2.0)) < 1e-12
+        interpolate_to_grid!(s, t)
+        @test t.physical[:, :, 1] == r
+        # a target reaching past the source: out_of_bounds handling as elsewhere
+        t2 = mk(9, 1.5)
+        r2 = interpolate_to_grid(s, t2)
+        outside = getGridpoints(t2)[:, 1] .> 1.0 + 1e-12
+        @test all(isnan, r2[outside, 1]) && !any(isnan, r2[.!outside, 1])
+    end
 end

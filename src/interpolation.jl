@@ -992,7 +992,14 @@ function interpolate_to_grid(source::SpringsteelGrid{G,I,J,K},
     elseif i_active && j_active && !k_active
         _interpolate_2d_ij!(result, source, target, matched, out_of_bounds)
     elseif i_active && !j_active && k_active
-        _interpolate_2d_ik!(result, source, target, matched, out_of_bounds)
+        # `_interpolate_2d_ik!` is the RZ (Chebyshev k) tensor path. A spline k (RiRk) goes
+        # through `evaluate_unstructured`, which carries the RiRk transform's positivity
+        # bounds and R1T1X wall data.
+        if source.kbasis isa SplineBasisArray
+            _interpolate_via_unstructured!(result, source, target, matched, out_of_bounds)
+        else
+            _interpolate_2d_ik!(result, source, target, matched, out_of_bounds)
+        end
     elseif i_active && j_active && k_active
         # `_interpolate_3d!` assumes the RRR (Spline×Spline×Spline) tensor-product
         # spectral layout. Cylindrical / spherical 3D grids (RLZ/SLZ/RLR/SLR)
