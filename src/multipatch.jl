@@ -2128,16 +2128,21 @@ function evaluate_grid_ipoints!(out::AbstractArray{Float64,3},
 
     buf = Matrix{Float64}(undef, nq, b_kDim)   # i-evaluated k-mode coefficients
     kscratch = Vector{Float64}(undef, kDim)
+    # R1T1X wall data interpolated to xq (nothing when no variable has any)
+    stencil = _rirk_wall_stencil_if_needed(grid, xq)
 
     for v in 1:nvars
         kcol = grid.kbasis.data[v]
+        xL, xR = _rirk_wall_flags(grid, v)
         for dr in 0:2
             # i-direction: evaluate each k-spectral mode's i-spline at xq
             for z in 1:b_kDim
                 r1 = (z - 1) * b_iDim + 1
                 isp = grid.ibasis.data[z, v]
                 copyto!(isp.b, 1, grid.spectral, r1 + (v - 1) * size(grid.spectral, 1), b_iDim)
-                CubicBSpline.SAtransform!(isp)
+                # Bounded fits exactly where `gridTransform` bounds them: the i-leg on
+                # every pass, the k-leg on the value pass (bitwise SAtransform! unbounded).
+                CubicBSpline.SAtransform_bounded!(isp)
                 CubicBSpline.SItransform(isp.params, isp.a, xq,
                                          view(buf, :, z), dr)
             end
@@ -2146,7 +2151,10 @@ function evaluate_grid_ipoints!(out::AbstractArray{Float64,3},
                 @inbounds for z in 1:b_kDim
                     kcol.b[z] = buf[q, z]
                 end
-                CubicBSpline.SAtransform!(kcol)
+                # R1T1X: the wall derivative at xq[q], as `gridTransform` installs it per column
+                (xL || xR) && _rirk_install_wall!(kcol, grid, stencil, q, v, dr, xL, xR)
+                dr == 0 ? CubicBSpline.SAtransform_bounded!(kcol) :
+                          CubicBSpline.SAtransform!(kcol)
                 z1 = (q - 1) * kDim + 1
                 z2 = z1 + kDim - 1
                 if dr == 0

@@ -547,8 +547,21 @@ function FIxtransform(ring::Fourier1D, ux::AbstractVector)
 
     # Do the inverse transform with derivative coefficients in place with a preallocated buffer
     FIxcoefficients(ring.params, ring.a, ring.ax)
-    mul!(ux, ring.ifftPlan, ring.ax)
+    _mul_into!(ux, ring.ifftPlan, ring.ax, ring._scratch_fft)
     return ux
+end
+
+
+# See Chebyshev._mul_into!: an FFTW plan applied into a caller's buffer that may be an
+# unaligned column view (odd lengths) goes through the ring's aligned scratch vector.
+function _mul_into!(out::AbstractVector, plan, src::AbstractVector, scratch::Vector)
+    if out isa StridedVector && stride(out, 1) == 1 && FFTW.alignment_of(out) == plan.oalign
+        mul!(out, plan, src)
+    else
+        mul!(scratch, plan, src)
+        copyto!(out, scratch)
+    end
+    return out
 end
 
 """
@@ -582,7 +595,7 @@ function FIxxtransform(ring::Fourier1D, uxx::AbstractVector)
     FIxcoefficients(ring.params, ring.a, ring.ax)
     copyto!(ring._scratch_ax, ring.ax)
     FIxcoefficients(ring.params, ring._scratch_ax, ring.ax)
-    mul!(uxx, ring.ifftPlan, ring.ax)
+    _mul_into!(uxx, ring.ifftPlan, ring.ax, ring._scratch_fft)
     return uxx
 end
 
