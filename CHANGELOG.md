@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-20
+
 ### Fixed
 
 - **Output only: `regularGridTransform` of a coupled (R3X-pinned) patch on RL, RLZ, RLR, SL,
@@ -1045,7 +1047,8 @@ mixed CubicBSpline / Fourier / Chebyshev bases, the solver framework, grid-to-gr
 interpolation, spectral filtering, multi-patch grid connections, basis-template
 caching, and grid relocation. See the Git tag history for releases prior to 1.1.0.
 
-[Unreleased]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.5.1...HEAD
+[1.5.1]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.3.1...v1.4.0
 [1.3.1]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.3.0...v1.3.1
