@@ -198,21 +198,25 @@ _cfixzz(z, L, gB, gT) = -2 * (gB / L - (gT + gB) / L^2 * z) + 2 * (L - 2z) * (-(
 
     # Boundary conditions. `CAtransform` maps B- to A-coefficients by a = b + gammaBC' b. For
     # every BC combination the result must satisfy each wall's condition EXACTLY for any
-    # input (the true value / slope of the represented polynomial), and the correction must
-    # be the least change of the nodal values in the discrete (trapezoid-weighted) norm
-    #   ||u||² = Σ''_j u_j² = M Σ_k w_k a_k²,   w = (1, 2, ..., 2, 1),
-    # the norm in which the one-sided Dirichlet projections are already least-change:
-    # W (a - b) lies in the span of the wall functionals.
-    @testset "BC projection: walls enforced, least change ($(_cc_name(b))/$(_cc_name(t)), N = $N)" for
-            (b, t) in _CC_BCS, N in (6, 9, 17)
+    # input (the true value / slope of the represented polynomial), both walls at once for the
+    # two-sided combinations. The correction a - b lies in the span of one fixed direction per
+    # constrained wall (the directions that define the projection):
+    #   Dirichlet (R1T0), bottom / top:  d = 1 / (-1)^n               (as since v1.0)
+    #   Neumann   (R1T1), bottom / top:  d = 1/c / (-1)^n / c,  c = (2, 1, ..., 1, 2)
+    # i.e. the correction directions of Wang et al. (1993)'s global-coefficient method, now
+    # applied against the TRUE slope Σ_k w_k a_k (±1)^(n+1) n² (w = (1, 2, ..., 2, 1)).
+    @testset "BC projection: walls enforced, Wang directions ($(_cc_name(b))/$(_cc_name(t)), N = $N)" for
+            (b, t) in _CC_BCS, N in (6, 9, 17, 64)
         cp = _CC.ChebyshevParameters(zmin = 0.0, zmax = 3.0, zDim = N, bDim = N, BCB = b, BCT = t)
         col = _CC.Chebyshev1D(cp)
         n = collect(0:N-1); w = [_cc_w(k, N) for k in 1:N]
-        funcs = Vector{Vector{Float64}}()
-        b == _CC.R1T0 && push!(funcs, w)                                   # u(zmin)
-        b == _CC.R1T1 && push!(funcs, w .* n .^ 2)                         # du/dξ at ξ = +1
-        t == _CC.R1T0 && push!(funcs, w .* (-1.0) .^ n)                    # u(zmax)
-        t == _CC.R1T1 && push!(funcs, w .* (-1.0) .^ (n .+ 1) .* n .^ 2)   # du/dξ at ξ = -1
+        c = [k == 1 || k == N ? 2.0 : 1.0 for k in 1:N]
+        funcs = Vector{Vector{Float64}}(); dirs = Vector{Vector{Float64}}()
+        b == _CC.R1T0 && (push!(funcs, w); push!(dirs, ones(N)))                          # u(zmin)
+        b == _CC.R1T1 && (push!(funcs, w .* n .^ 2); push!(dirs, 1.0 ./ c))                # u'(ξ = +1)
+        t == _CC.R1T0 && (push!(funcs, w .* (-1.0) .^ n); push!(dirs, (-1.0) .^ n))       # u(zmax)
+        t == _CC.R1T1 && (push!(funcs, w .* (-1.0) .^ (n .+ 1) .* n .^ 2);
+                          push!(dirs, (-1.0) .^ n ./ c))                                  # u'(ξ = -1)
         for trial in 1:3
             bb = [sin(1.3k * trial) + 0.2cos(0.7k^2) for k in 1:N]
             a = _CC.CAtransform(col, bb)
@@ -223,11 +227,11 @@ _cfixzz(z, L, gB, gT) = -2 * (gB / L - (gT + gB) / L^2 * z) + 2 * (L - 2z) * (-(
             if isempty(funcs)
                 @test a == bb
             else
-                # least change: W (a - b) = C' λ for some λ
-                C = permutedims(hcat(funcs...))
-                r = w .* (a .- bb)
-                λ = C' \ r
-                @test maximum(abs.(C' * λ .- r)) < 1e-12 * max(maximum(abs, r), 1e-300)
+                # the correction is a combination of the walls' directions: a - b = D λ
+                D = hcat(dirs...)
+                r = a .- bb
+                λ = D \ r
+                @test maximum(abs.(D * λ .- r)) < 1e-12 * max(maximum(abs, r), 1e-300)
             end
             # idempotent: an admissible input is left unchanged
             @test maximum(abs.(_CC.CAtransform(col, a) .- a)) < 1e-12 * maximum(abs, a)
@@ -242,9 +246,26 @@ _cfixzz(z, L, gB, gT) = -2 * (gB / L - (gT + gB) / L^2 * z) + 2 * (L - 2z) * (-(
         t == _CC.R1T1 && @test abs(ux[end])  < 1e-11
     end
 
+    @testset "every BC combination enforces both walls for every size (zDim 3 to 64)" begin
+        for (b, t) in _CC_BCS, N in 3:64
+            cp = _CC.ChebyshevParameters(zmin = 0.0, zmax = 1.0, zDim = N, bDim = N, BCB = b, BCT = t)
+            col = _CC.Chebyshev1D(cp)
+            n = collect(0:N-1); w = [_cc_w(k, N) for k in 1:N]
+            bb = [cos(0.37k^2) for k in 1:N]
+            a = _CC.CAtransform(col, bb)
+            s = maximum(abs, bb) * N^2
+            ok = true
+            b == _CC.R1T0 && (ok &= abs(sum(w .* a)) < 1e-11 * s)
+            b == _CC.R1T1 && (ok &= abs(sum(w .* a .* n .^ 2)) < 1e-11 * s)
+            t == _CC.R1T0 && (ok &= abs(sum(w .* a .* (-1.0) .^ n)) < 1e-11 * s)
+            t == _CC.R1T1 && (ok &= abs(sum(w .* a .* (-1.0) .^ (n .+ 1) .* n .^ 2)) < 1e-11 * s)
+            @test ok
+        end
+    end
+
     @testset "the Dirichlet-only projections are unchanged" begin
-        # R1T0 alone and R1T0/R1T0 were already the least-change projections; their gammaBC
-        # must be what it was (the explicit construction of v1.5.0, written out here)
+        # R1T0 alone and R1T0/R1T0 already enforced their walls exactly; their gammaBC must be
+        # what it was (the explicit construction of v1.5.0, written out here)
         for N in (6, 17)
             g1 = ones(N); g1[2:N-1] .*= 2.0; g1 .*= (-0.5 / (N - 1))
             cp = _CC.ChebyshevParameters(zmin = 0.0, zmax = 1.0, zDim = N, bDim = N,

@@ -1045,35 +1045,48 @@ function _wall_functional(N::Int, bc::Symbol, side::Symbol)
 end
 
 """
-    _least_change_gammaBC(cp, bcb, bct) -> Matrix{Float64}
+    _wang_gammaBC(cp, bcb, bct) -> Matrix{Float64}
 
 `gammaBC` for a Chebyshev column with at least one Neumann (`R1T1`) wall: `a = b + gammaBC' b`
-is the admissible coefficient vector nearest to `b` in the discrete norm of the nodal values,
+satisfies every constrained wall's condition exactly, jointly for the two-sided combinations.
+With the wall functionals stacked in `C` (one row per constrained wall: the TRUE value or slope
+of the represented polynomial, see `_wall_functional`) and one correction direction per wall in
+the columns of `D`,
 
-    ‖u‖² = Σ''_j u_j² = M Σ_k w_k a_k²,   w = (1, 2, …, 2, 1),  M = zDim - 1
+    a = b - D (C D)⁻¹ C b.
 
-(Σ'' halves the two end nodes; the equality is the DCT-I orthogonality relation). With the wall
-functionals stacked in `C` (one row per constrained wall, the TRUE value or slope of the
-represented polynomial, see `_wall_functional`) and `W = diag(w)`,
+The directions are those of the Wang et al. (1993) global-coefficient method for a Neumann
+wall, `1/c` at the bottom and `(-1)ⁿ/c` at the top (`c = (2, 1, …, 1, 2)`, i.e. a flat
+correction across the modes, halved on the first and last coefficient), and those of the
+existing Dirichlet projections, `1` and `(-1)ⁿ`, for an `R1T0` wall. `C D` is invertible for
+every supported combination and size (tested for `zDim` = 3 … 64).
 
-    a = b - W⁻¹Cᵀ (C W⁻¹ Cᵀ)⁻¹ C b,
+Up to v1.5.0 the Neumann walls used these directions against the slope with the last
+coefficient at full weight (not the slope of the polynomial), and the two-sided combinations
+added two separate rank-1 corrections, which enforced neither wall in general. The
+least-change alternative in the trapezoid-weighted nodal norm (direction `∝ n²` for a slope)
+was measured to be less robust in a compressible-model test and was not adopted.
 
-the W-orthogonal projection onto `C a = 0`. Both walls are enforced jointly, whatever the
-combination. This is the norm in which the Dirichlet projections (`R1T0` alone, and
-`R1T0`/`R1T0`, whose two corrections are W-orthogonal) already are least-change, so the
-whole family is one rule. Up to v1.5.0 the Neumann walls used the Wang et al. (1993)
-global-coefficient correction against the slope with the last coefficient at full weight
-(not the slope of the polynomial), and the two-sided combinations added two non-orthogonal
-rank-1 corrections that enforced neither wall in general.
+> Wang, H., Lacroix, S., & Labrosse, G. (1993). *A Chebyshev collocation method for the
+> Navier–Stokes equations with application to double-diffusive convection*.
+> JCP **109**, 133. https://doi.org/10.1006/jcph.1993.1133
 """
-function _least_change_gammaBC(cp::ChebyshevParameters, bcb::Symbol, bct::Symbol)
+function _wang_gammaBC(cp::ChebyshevParameters, bcb::Symbol, bct::Symbol)
     N = cp.zDim
+    cinv = [(k == 1 || k == N) ? 0.5 : 1.0 for k in 1:N]
+    alt = [(-1.0)^(k - 1) for k in 1:N]
     rows = Vector{Vector{Float64}}()
-    bcb === :R0 || push!(rows, _wall_functional(N, bcb, :bottom))
-    bct === :R0 || push!(rows, _wall_functional(N, bct, :top))
+    dirs = Vector{Vector{Float64}}()
+    if bcb !== :R0
+        push!(rows, _wall_functional(N, bcb, :bottom))
+        push!(dirs, bcb === :R1T0 ? ones(N) : cinv)
+    end
+    if bct !== :R0
+        push!(rows, _wall_functional(N, bct, :top))
+        push!(dirs, bct === :R1T0 ? alt : alt .* cinv)
+    end
     C = permutedims(reduce(hcat, rows))                 # m × N
-    winv = [(k == 1 || k == N) ? 1.0 : 0.5 for k in 1:N]
-    D = winv .* permutedims(C)                         # W⁻¹ Cᵀ, N × m
+    D = reduce(hcat, dirs)                              # N × m
     P = D * ((C * D) \ C)                              # a - b = -P b
     return -permutedims(P)                              # gammaBC with a = b + gammaBC' b
 end
@@ -1087,11 +1100,10 @@ Following the Ooyama (2002) nomenclature, returns:
 - A zero `Vector{Float64}` for `R0/R0` (Dirichlet at both ends — no correction needed)
 - A rank-1 `Vector{Float64}` or `Matrix{Float64}` for a Dirichlet (`R1T0`) wall (R1T0/R0,
   R0/R1T0), and their sum for R1T0/R1T0
-- For any combination with a Neumann (`R1T1`) wall, the joint least-change projection of
-  [`_least_change_gammaBC`](@ref) (`N×N`)
+- For any combination with a Neumann (`R1T1`) wall, the joint projection of
+  [`_wang_gammaBC`](@ref) (`N×N`)
 
-Every combination is the least change of the nodal values (trapezoid-weighted discrete norm)
-that makes the represented polynomial satisfy each wall's condition exactly.
+Every combination makes the represented polynomial satisfy each wall's condition exactly.
 
 # Returns
 - `Array{Float64}`: Vector or matrix depending on BC combination
@@ -1154,9 +1166,9 @@ function calcGammaBC(cp::ChebyshevParameters)
         return gammaBC  
         
     elseif bcb in (:R0, :R1T0, :R1T1) && bct in (:R0, :R1T0, :R1T1)
-        # Any combination with a Neumann (R1T1) wall: the least-change projection onto the
-        # wall conditions, see `_least_change_gammaBC`.
-        return _least_change_gammaBC(cp, bcb, bct)
+        # Any combination with a Neumann (R1T1) wall: the joint projection onto the true wall
+        # conditions along the Wang directions, see `_wang_gammaBC`.
+        return _wang_gammaBC(cp, bcb, bct)
     else
         bcs = "$(cp.BCB), $(cp.BCT)"
         throw(DomainError(bcs, "Chebyshev boundary condition combination not implemented"))
