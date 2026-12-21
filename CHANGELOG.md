@@ -53,6 +53,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MethodError`**: the same-geometry (i, k) path assumed a Chebyshev k. A spline k now goes
   through `evaluate_unstructured` on the target's mish points; RZ is unchanged.
 - New test file `regular_grid_rirk_native.jl` (group `multipatch`) for the four RiRk items above.
+- **Chebyshev columns: derivatives, integral, solver matrices and boundary conditions were
+  inconsistent with the expansion they hold. RESULTS CHANGE for every Chebyshev column with a
+  non-R0 boundary condition (RZ, RLZ, SLZ, Z, ZZ, ZZZ, LLZ verticals).** A column holds
+  `u = a₁ + 2 Σ a_k T_{k-1} + a_N T_{N-1}` (half weight on the first and last coefficients).
+  `CIxcoefficients` gave the last coefficient full weight and left `ax[N]` unset: `d/dz` was
+  off by `a_N T'_{N-1}/scale` (zero at interior nodes, `(N-1)² |a_N| / |scale|` at the two end
+  levels), `d²/dz²` at every level, and the four-argument `CIxtransform` returned the caller's
+  stale `ax[N]`. The solver's `dct_1st_derivative` / `dct_2nd_derivative` had the same error in
+  their last column. The Neumann (`R1T1`) `gammaBC` enforced that full-weight slope, so a
+  Neumann column reported a zero wall slope its polynomial did not have, and the two-sided
+  combinations with a Neumann wall (`R1T1/R1T1`, `R1T0/R1T1`, `R1T1/R1T0`) enforced neither
+  wall's condition for general input. `CIIntcoefficients` was exact only when the top two
+  coefficients vanished. All are now exact for the represented polynomial. Every combination
+  with a Neumann wall is one joint projection onto the TRUE wall value/slope, along the Wang
+  et al. (1993) correction directions for a Neumann wall (`1/c` bottom, `(-1)ⁿ/c` top, flat
+  across the modes) and the existing directions for a Dirichlet wall; both walls are enforced
+  for every combination and size. `R0`, `R1T0` alone, `R0/R1T0` and `R1T0/R1T0` are bitwise
+  unchanged. (The least-change direction in the trapezoid-weighted nodal norm, `∝ n²` for a
+  slope, was measured as the alternative: in a compressible-model RZ test it first failed at
+  step 107 against 190 for v1.5.0 and 213 for the Wang direction in an explicit density
+  current, and at 797 against 806 / 806 in a semi-implicit run near its limit.) The off-mish
+  evaluators use closed forms at the end levels. Since `a_N` comes from the boundary-condition
+  correction (the transform's filter / truncation leaves it ~0 otherwise), `R0/R0` columns change
+  only by rounding at the end levels of the regular-grid derivative output. New test file
+  `chebyshev_calculus.jl`. Fixture `ring_rule_default.jld2`: the RLZ case's regular-grid
+  z-derivatives at the two end levels were amended (83 sampled entries, max change 1.2e-7,
+  3e-9 relative); everything else recorded there is bitwise unchanged.
+- **`set_boundary_values!` (RR, RZ, RiRk) built the R3X border trio from the secondary
+  direction's A-coefficients**, while each mode's i-spline carries its B-coefficient: the pinned
+  border carried the wrong profile (native field off by 40 to 430 against an analytic field with
+  a 1e-3 representation error on a 10 x 16 child; RZ was right only for R0/R0). Now from `b`.
+  Coupled patches using `PatchInterface` / `compute_interface_payload` were not affected. New
+  test file `set_boundary_values_space.jl`.
+- **`gridTransform!` on a `Z` grid with an odd `iDim` threw "FFTW plan applied to output with
+  wrong memory alignment"**: the in-place `CIxtransform` / `CIxxtransform` (and `FIxtransform` /
+  `FIxxtransform`) applied an FFTW plan directly into an odd-length column view of the physical
+  array, 8 bytes off the plan's alignment. Such buffers are now filled through the basis's own
+  scratch vector (same values). New test file `odd_length_views.jl`.
 
 ## [1.5.0] - 2026-12-13
 
