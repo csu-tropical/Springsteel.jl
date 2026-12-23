@@ -992,7 +992,14 @@ function interpolate_to_grid(source::SpringsteelGrid{G,I,J,K},
     elseif i_active && j_active && !k_active
         _interpolate_2d_ij!(result, source, target, matched, out_of_bounds)
     elseif i_active && !j_active && k_active
-        _interpolate_2d_ik!(result, source, target, matched, out_of_bounds)
+        # `_interpolate_2d_ik!` is the RZ (Chebyshev k) tensor path. A spline k (RiRk) goes
+        # through `evaluate_unstructured`, which carries the RiRk transform's positivity
+        # bounds and R1T1X wall data.
+        if source.kbasis isa SplineBasisArray
+            _interpolate_via_unstructured!(result, source, target, matched, out_of_bounds)
+        else
+            _interpolate_2d_ik!(result, source, target, matched, out_of_bounds)
+        end
     elseif i_active && j_active && k_active
         # `_interpolate_3d!` assumes the RRR (Spline×Spline×Spline) tensor-product
         # spectral layout. Cylindrical / spherical 3D grids (RLZ/SLZ/RLR/SLR)
@@ -1349,10 +1356,15 @@ end
 
 """Get a scratch Spline1D from kbasis.data, handling 2D and 3D storage."""
 function _get_kbasis_scratch(source::SpringsteelGrid, sv::Int)
-    if ndims(source.kbasis.data) == 3
+    nd = ndims(source.kbasis.data)
+    if nd == 3
         return source.kbasis.data[1, 1, sv]
-    else
+    elseif nd == 2
         return source.kbasis.data[1, sv]
+    else
+        # RiRk: one shared k-spline per variable (a Vector); `data[1, sv]` was a
+        # BoundsError for every variable but the first.
+        return source.kbasis.data[sv]
     end
 end
 
@@ -1779,7 +1791,8 @@ function _eval_single_kdim(source::SpringsteelGrid, coeffs::AbstractVector{Float
         for l in eachindex(coeffs)
             scratch.b[l] = coeffs[l]
         end
-        SAtransform!(scratch)
+        # A value evaluation: the k-leg positivity bound applies, as in `gridTransform`.
+        SAtransform_bounded!(scratch)
         return CubicBSpline.SItransform(scratch.params, scratch.a, z, 0)
     elseif source.kbasis isa ChebyshevBasisArray
         col = source.kbasis.data[sv]
@@ -1872,21 +1885,27 @@ function _eval_unstructured_2d_ik(source::SpringsteelGrid, pts::AbstractMatrix{F
     ibuf = zeros(Float64, npts, b_kDim)
     xi_pts = view(pts, :, 1)
 
-    # Step 1: one i-spline SAtransform per k-mode, batch-evaluated at all points
+    # Step 1: one i-spline SAtransform per k-mode, batch-evaluated at all points. Bounded
+    # as in the RiRk `gridTransform` (a no-op without a positivity bound, and on RZ).
     for z in 1:b_kDim
         r1 = (z - 1) * b_iDim + 1
         sp = source.ibasis.data[z, sv]
         sp.b .= view(source.spectral, r1:r1 + b_iDim - 1, sv)
-        SAtransform!(sp)
+        SAtransform_bounded!(sp)
         CubicBSpline.SItransform(sp.params, sp.a, xi_pts, view(ibuf, :, z))
     end
 
-    # Step 2: per-point k-direction combination
+    # Step 2: per-point k-direction combination. RiRk with R1T1X: the wall derivative at
+    # each point's x is installed first, as `gridTransform` installs each column's.
+    xL, xR = _rirk_wall_flags(source, sv)
+    stencil = (xL || xR) ? _rirk_wall_stencil(source, xi_pts) : nothing
     k_coeffs = zeros(Float64, b_kDim)
     for n in 1:npts
         for z in 1:b_kDim
             k_coeffs[z] = ibuf[n, z]
         end
+        (xL || xR) && _rirk_install_wall!(_get_kbasis_scratch(source, sv), source, stencil,
+                                          n, sv, 0, xL, xR)
         result[n] = _eval_single_kdim(source, k_coeffs, sv, pts[n, 2])
     end
     return result
@@ -2528,9 +2547,11 @@ function set_boundary_values!(grid::RR_Grid, side::Symbol, var::String,
 
     for (idx, bc_phys) in enumerate([u0, u1, u2])
         scratch_j.uMish .= bc_phys
+        # The i-spline of mode l carries the j-spline's B-coefficient b_l (spectralTransform
+        # stores SBtransform output; gridTransform feeds it back as `b` before SA), so the
+        # border trio is the SB projection of the border profiles, not the SA output.
         CubicBSpline.SBtransform!(scratch_j)
-        CubicBSpline.SAtransform!(scratch_j)
-        bc_spectral[idx, :] .= scratch_j.a[1:b_jDim]
+        bc_spectral[idx, :] .= scratch_j.b[1:b_jDim]
     end
 
     # Set per-mode ahat on each i-spline
@@ -2567,9 +2588,11 @@ function set_boundary_values!(grid::RZ_Grid, side::Symbol, var::String,
     bc_spectral = zeros(3, b_kDim)
     for (idx, bc_phys) in enumerate([u0, u1, u2])
         cheb.uMish .= bc_phys
+        # The modes carry the Chebyshev B-coefficients (CBtransform output; gridTransform
+        # applies CAtransform after the i-evaluation), so the trio is taken from `b`. Up to
+        # v1.5.0 this used `a`, equal to the padded `b` only for R0/R0.
         Chebyshev.CBtransform!(cheb)
-        Chebyshev.CAtransform!(cheb)
-        bc_spectral[idx, :] .= cheb.a[1:b_kDim]
+        bc_spectral[idx, :] .= cheb.b[1:b_kDim]
     end
 
     # Set per-mode ahat on each i-spline
@@ -2586,7 +2609,7 @@ end
 Set inhomogeneous R3X boundary conditions on a 2D RiRk grid (Spline×Spline-in-k,
 i-dim only). Mirrors the RZ method, but the k-direction is a cubic B-spline, so
 the boundary arrays are transformed to k-spline spectral space with
-`SBtransform!`/`SAtransform!` rather than the Chebyshev transforms.
+`SBtransform!` (the B-coefficients the modes carry) rather than the Chebyshev transform.
 
 # Arguments
 - `grid`: 2D RiRk grid with R3X boundary condition on the i-dimension
@@ -2606,9 +2629,11 @@ function set_boundary_values!(grid::RiRk_Grid, side::Symbol, var::String,
     bc_spectral = zeros(3, b_kDim)
     for (idx, bc_phys) in enumerate([u0, u1, u2])
         kspl.uMish .= bc_phys
+        # The modes carry the k-spline's B-coefficients (SBtransform output; gridTransform
+        # feeds them back as `b` before SA), so the trio is the SB projection of the
+        # profiles. Up to v1.5.0 this used the SA output `a` (wrong space).
         CubicBSpline.SBtransform!(kspl)
-        CubicBSpline.SAtransform!(kspl)
-        bc_spectral[idx, :] .= kspl.a[1:b_kDim]
+        bc_spectral[idx, :] .= kspl.b[1:b_kDim]
     end
 
     # Set per-mode ahat on each i-spline

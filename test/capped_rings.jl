@@ -100,6 +100,10 @@ include(joinpath(@__DIR__, "fixtures", "make_ring_rule_fixtures.jl"))
     #     vertical (RLZ) at the vertical endpoints, which `CItransform_matrix` evaluates at
     #     ξ = ±(1 - 1e-10) through 1/sin(t) and 1/sin³(t) (sin t ≈ 1.4e-5), amplifying the
     #     coefficient rounding by ~1e13. Those entries are held to 1e-6.
+    #     Since 1.5.1 those end levels use the closed forms T'_n(±1), T''_n(±1); the RLZ
+    #     regular-grid entries were amended in the fixture then (83 of the 1024 sampled
+    #     entries, slots 6/7 at z = 0 and 10, max change 1.2e-7 = 3e-9 relative; every other
+    #     recorded output bitwise unchanged). The looser tolerance is kept.
     ringrule_ref = JLD2.load(joinpath(@__DIR__, "fixtures", "ring_rule_default.jld2"))
     recorded_here = ringrule_ref["platform"] == ringrule_platform()
     TOL_SPECTRAL, TOL_OUTPUT, TOL_CHEB_ENDPOINT = 1e-13, 1e-10, 1e-6
