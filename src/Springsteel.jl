@@ -268,7 +268,7 @@ export Itransform, Itransform!, Ixtransform, Ixxtransform, IInttransform
 export SplineParameters, Spline1D
 export createGrid, getGridpoints, calcTileSizes
 export read_physical_grid, write_grid, check_grid_dims
-export save_grid, load_grid, write_netcdf, read_netcdf
+export save_grid, load_grid, grid_border_status, write_netcdf, read_netcdf
 export calcPatchMap, calcHaloMap, allocateSplineBuffer, num_columns
 export calcPatchMap_multidim, calcHaloMap_multidim
 export sumSpectralTile!, setSpectralTile!, getBorderSpectral, sumSharedSpectral

@@ -11,6 +11,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`save_grid` / `load_grid` lost the border of a nested child.** The boundary data of an
+  inhomogeneous condition is kept outside `params`, `spectral` and `physical`, and none of it
+  was written: the R3X border coefficients of a child patch or of `set_boundary_values!` (each
+  i-spline's `ahat` on R, RR, RZ, RiRk, RRR; the per-wavenumber registry on RL, RLZ, RLR, SL,
+  SLZ, SLR), the R1T1X wall derivatives of `set_wall_derivatives!` (RiRk), inhomogeneous j- and
+  k-splines, and coefficient lower bounds set at run time (`set_lower_bound!`). The stored arrays
+  were right, but every transform, interpolation or regular-grid output of the RELOADED grid used
+  a zero border (6.8 m/s error in u near the border of a nested RLR vortex child). All of it is
+  now saved and restored, and the reloaded grid transforms bitwise as the saved one (same
+  process; another process may choose other FFTW plans). Grids without such data are bitwise
+  unchanged. New test file `save_load_border.jl` (group `multipatch`).
+  - File format 1.2: the 1.1 contents plus the groups `border` and `bounds`. Older Springsteel
+    versions read a new file as they read their own (the groups are ignored: zero border, no
+    warning).
+  - Files of format 1.0/1.1 still load. They cannot say what the border was: if the grid has an
+    R3X or R1T1X condition, `load_grid` warns and leaves it zero, to be set again from the parent.
+    The new `grid_border_status(filename)` returns `:stored`, `:homogeneous` (nothing to store),
+    `:unset` (the condition exists but no data had been given when the grid was saved) or
+    `:unknown` (an older file of such a grid). Run-time bounds missing from an older file are not
+    detectable.
 - **Output only: `regularGridTransform` of a coupled (R3X-pinned) patch on RL, RLZ, RLR, SL,
   SLZ, SLR ignored each wavenumber's border coefficients.** These grids solve every
   wavenumber (and every vertical level) of a variable on the same few radial splines, so a

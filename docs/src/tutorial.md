@@ -395,6 +395,10 @@ spectralTransform!(grid2)    # works, no fresh createGrid needed
 gridTransform!(grid2)
 ```
 
+The boundary data of a nested child (and any other R3X or R1T1X data) is
+saved and restored too. Files from Springsteel 1.5.0 or earlier do not hold
+it: [`grid_border_status`](@ref) tells, and `load_grid` warns.
+
 JLD2 is the format to use for checkpointing, restarting simulations,
 and passing spectral state between processes.
 

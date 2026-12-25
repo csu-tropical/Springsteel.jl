@@ -183,7 +183,7 @@ using DataFrames
                 mktempdir() do dir
                     f2 = joinpath(dir, "new.jld2")
                     save_grid(f2, grid)
-                    @test jldopen(f2, "r") do f; f["format_version"]; end == "1.1"
+                    @test jldopen(f2, "r") do f; f["format_version"]; end == "1.2"
                     g2 = load_grid(f2)
                     @test g2.params.num_cells_j == grid.params.num_cells_j
                     @test g2.params.num_cells_k == grid.params.num_cells_k

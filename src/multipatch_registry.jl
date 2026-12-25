@@ -9,6 +9,7 @@
 # This registry stores per-wavenumber ahat buffers keyed by grid identity.
 # update_interface! (in multipatch.jl) populates it; gridTransform (in
 # transforms_cylindrical.jl etc.) reads from it; multiGridTransform! clears it.
+# save_grid / load_grid (io.jl) store and restore a grid's entry.
 #
 # Layout: _WN_AHAT_REGISTRY[objectid(grid)] = Dict(v => Matrix(ahat_len, n_slots))
 # where n_slots = 1 + 2*kDim, column 1 = k=0, columns 2k..2k+1 = k real/imag.
