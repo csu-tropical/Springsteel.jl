@@ -88,6 +88,9 @@ grid_center
 `grid_center` returns `(0.0, 0.0)` for grids that have never been
 relocated. It reflects the cumulative displacement from the grid's
 original construction origin, not the absolute Cartesian position.
+[`save_grid`](@ref) stores the centre and [`load_grid`](@ref) restores it; a file
+written by Springsteel 1.5.0 or earlier does not hold it, and a patch loaded from
+one reports `(0.0, 0.0)` even if it had been moved.
 
 ## Boundary strategies
 

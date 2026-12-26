@@ -12,7 +12,7 @@ const _RL_Grid  = SpringsteelGrid{CylindricalGeometry, <:SplineBasisArray, <:Fou
 const _RLZ_Grid_Reloc = SpringsteelGrid{CylindricalGeometry, <:SplineBasisArray, <:FourierBasisArray, <:ChebyshevBasisArray}
 const _RLR_Grid_Reloc = SpringsteelGrid{CylindricalGeometry, <:SplineBasisArray, <:FourierBasisArray, <:SplineBasisArray}
 
-# objectid(grid) => centre, for grids that have been moved.
+# objectid(grid) => centre, for grids that have been moved. `save_grid` stores it.
 const _GRID_CENTER_REGISTRY = _GridRegistry{Tuple{Float64, Float64}}()
 
 """
@@ -22,7 +22,9 @@ Return the current center `(x, y)` of a cylindrical grid in Cartesian
 coordinates, relative to its construction origin.
 
 Defaults to `(0.0, 0.0)` for grids that have never been relocated.
-Updated automatically by `relocate_grid!`.
+Updated automatically by `relocate_grid!`, and kept by [`save_grid`](@ref) /
+[`load_grid`](@ref) (files of Springsteel 1.5.0 and earlier do not hold it and
+load with `(0.0, 0.0)`).
 """
 function grid_center(grid::Union{_RL_Grid, _RLZ_Grid_Reloc, _RLR_Grid_Reloc})
     return get(_GRID_CENTER_REGISTRY, objectid(grid), (0.0, 0.0))
@@ -136,8 +138,9 @@ function relocate_grid!(grid::Union{_RLZ_Grid_Reloc, _RLR_Grid_Reloc},
 end
 
 function _update_grid_center!(grid::SpringsteelGrid, shift::NTuple{2, Float64})
-    old = get(_GRID_CENTER_REGISTRY, objectid(grid), (0.0, 0.0))
+    old = grid_center(grid)
     _GRID_CENTER_REGISTRY[objectid(grid)] = (old[1] + shift[1], old[2] + shift[2])
+    return nothing
 end
 
 function relocate_grid(grid::SpringsteelGrid, new_center::NTuple{2, Float64}; kwargs...)

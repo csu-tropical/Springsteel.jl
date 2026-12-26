@@ -381,8 +381,10 @@ one previously written by `save_grid` (`load_grid`).
 transforms use that is in none of them: the boundary data of inhomogeneous
 conditions (R3X: a nested child pinned by its parent, or
 [`set_boundary_values!`](@ref); R1T1X: [`set_wall_derivatives!`](@ref)) and the
-coefficient lower bounds set at run time ([`set_lower_bound!`](@ref)).  FFTW
-plans and other non-serializable objects are intentionally omitted.
+coefficient lower bounds set at run time ([`set_lower_bound!`](@ref)).  For a
+grid that can be relocated (`RL`, `RLZ`, `RLR`) it also stores the centre
+([`grid_center`](@ref)).  FFTW plans and other non-serializable objects are
+intentionally omitted.
 
 `load_grid` calls [`createGrid`](@ref) to reconstruct all basis objects and FFTW
 plans from `params`, then copies the archived arrays and boundary data into the
@@ -398,21 +400,27 @@ fresh grid, so a nested child loaded alone transforms as the saved one did.
 
 # Returns — `load_grid`
 A fully functional [`SpringsteelGrid`](@ref) with the same geometry,
-parameters, spectral coefficients, physical values and boundary data as the
-saved grid.  FFTW plans are freshly initialised and ready for use.
+parameters, spectral coefficients, physical values, boundary data and centre as
+the saved grid.  FFTW plans are freshly initialised and ready for use.
 
 # File format
-Version 1.2 (`format_version`) adds the groups `border` and `bounds` to the
-three arrays of 1.0/1.1.
+Version 1.2 (`format_version`) adds the groups `border` and `bounds` and the
+key `grid_center` to the three arrays of 1.0/1.1.
 - **A 1.0/1.1 file** (Springsteel 1.5.0 and earlier) loads as before.  It cannot
   say what the boundary data was: if the grid has an R3X or R1T1X condition,
   `load_grid` warns and leaves that data ZERO, so `physical` holds the saved
   values but a new transform differs from them near the border until the data is
   set again (for a nested child, from its parent: [`update_interface!`](@ref) or
   [`apply_interface_payload!`](@ref)).  [`grid_border_status`](@ref) reports this
-  without loading.  Bounds set at run time are missing without notice.
+  without loading.  Bounds set at run time are missing without notice, and so is
+  the centre of a relocated patch: nothing in the file tells that it was moved,
+  and [`grid_center`](@ref) is `(0.0, 0.0)` after loading.
 - **A 1.2 file read by an older Springsteel** loads, the new groups ignored:
   the zero border above, without the warning.
+
+# Threads
+`load_grid` may run in one task while another transforms a different grid.  A
+grid must not be saved while another task transforms or relocates that grid.
 
 # Example
 ```julia
@@ -432,6 +440,7 @@ function save_grid(filename::String, grid::SpringsteelGrid; compress::Bool=true)
         f["physical"]       = grid.physical
         _save_border!(f, grid)
         _save_bounds!(f, grid)
+        _has_center(grid) && (f["grid_center"] = collect(grid_center(grid)))
     end
     return nothing
 end
@@ -455,8 +464,11 @@ _upgrade_params(p) = SpringsteelGridParameters(;
 #   border/wall_du         the k-basis wall derivatives (R1T1X)
 #   bounds/<name>/set      which splines of the set carry a lower bound
 #   bounds/<name>/lower    bDim × nsplines, zero where none
+#   grid_center            [x, y] of `grid_center` (RL, RLZ, RLR; not read by a transform)
 # `border/ahat` and `border/registry` are both needed: with a registry entry the shared
 # splines' ahat is only working storage, without one it is the grid's boundary data.
+
+_has_center(grid::SpringsteelGrid) = grid isa Union{_RL_Grid, _RLZ_Grid_Reloc, _RLR_Grid_Reloc}
 
 _spline_sets(grid::SpringsteelGrid) = Pair{String,Vector{CubicBSpline.Spline1D}}[
     name => vec(splines) for (name, splines) in (
@@ -500,30 +512,44 @@ function _load_border!(grid::SpringsteelGrid, f)
         end
     end
     haskey(f, "border/wall_du") && (grid.kbasis.wall_du .= f["border/wall_du"])
-    if haskey(f, "border/registry")
-        g = f["border/registry"]
-        _register_loaded_border!(grid,
-            Dict{Int,Matrix{Float64}}(parse(Int, v) => g[v] for v in keys(g)))
-    end
     return nothing
 end
 
-# The registry is keyed by `objectid` and holds a grid's entry after the grid is gone. An
-# entry is as large as the grid's `spectral`, so a script that loads a nested child from every
+# What the file holds of the two registries, `nothing` where the default applies.
+function _load_registries!(grid::SpringsteelGrid, f)
+    border = center = nothing
+    if haskey(f, "border/registry")
+        g = f["border/registry"]
+        border = Dict{Int,Matrix{Float64}}(parse(Int, v) => g[v] for v in keys(g))
+    end
+    if _has_center(grid) && haskey(f, "grid_center")
+        x, y = f["grid_center"]
+        (x, y) == (0.0, 0.0) || (center = (Float64(x), Float64(y)))
+    end
+    return _register_loaded!(grid, border, center)
+end
+
+# The registries are keyed by `objectid` and hold a grid's entry after the grid is gone. A
+# border is as large as the grid's `spectral`, so a script that loads a nested child from every
 # checkpoint of a run would keep them all: each load first drops the entries of earlier LOADED
 # grids that have been collected (their `spectral` array is what the weak reference watches).
-const _LOADED_BORDERS = Vector{Tuple{UInt, WeakRef}}()
-const _LOADED_BORDERS_LOCK = ReentrantLock()
+const _LOADED_GRIDS = Vector{Tuple{UInt, WeakRef}}()
+const _LOADED_GRIDS_LOCK = ReentrantLock()
 
-function _register_loaded_border!(grid::SpringsteelGrid, entry::Dict{Int,Matrix{Float64}})
-    lock(_LOADED_BORDERS_LOCK) do
-        filter!(_LOADED_BORDERS) do (id, ref)
-            ref.value === nothing || return true
-            delete!(_WN_AHAT_REGISTRY, id)
-            return false
+function _register_loaded!(grid::SpringsteelGrid, border, center)
+    id = objectid(grid)
+    lock(_LOADED_GRIDS_LOCK) do
+        gone = UInt[i for (i, ref) in _LOADED_GRIDS if ref.value === nothing]
+        filter!(e -> last(e).value !== nothing, _LOADED_GRIDS)
+        for (registry, entry) in ((_WN_AHAT_REGISTRY, border), (_GRID_CENTER_REGISTRY, center))
+            entry === nothing && !any(i -> haskey(registry, i), gone) && continue
+            _modify!(registry) do d
+                foreach(i -> delete!(d, i), gone)
+                entry === nothing || (d[id] = entry)
+            end
         end
-        _WN_AHAT_REGISTRY[objectid(grid)] = entry
-        push!(_LOADED_BORDERS, (objectid(grid), WeakRef(grid.spectral)))
+        (border === nothing && center === nothing) ||
+            push!(_LOADED_GRIDS, (id, WeakRef(grid.spectral)))
     end
     return nothing
 end
@@ -608,8 +634,8 @@ end
 Reload a grid previously written by [`save_grid`](@ref). Reads the
 serialised `params`, `spectral`, and `physical` arrays from `filename`,
 calls [`createGrid`](@ref) to reconstruct basis objects and FFTW plans,
-then copies the archived arrays, the boundary data and the lower bounds
-into the fresh grid.
+then copies the archived arrays, the boundary data, the lower bounds and
+the centre of a relocated patch into the fresh grid.
 
 The returned grid is fully functional — transforms, interpolation, and
 the solver can all be applied to it immediately.
@@ -640,6 +666,7 @@ function load_grid(filename::String)
         grid.physical .= f["physical"]
         _load_border!(grid, f)
         _load_bounds!(grid, f)
+        _load_registries!(grid, f)
         _border_status(f, grid.params) === :unknown && @warn(
             "load_grid: this file was written by a Springsteel version that did not save " *
             "border data. The grid has an inhomogeneous boundary condition (a nested child, " *

@@ -8,6 +8,8 @@
 #     per wavenumber and vertical mode), as those grids share a few radial splines;
 #   - `ahat` of j- and k-splines, and the k-basis `wall_du` columns (R1T1X on RiRk);
 #   - lower bounds installed at run time with `set_lower_bound!` (not in `params.positivity`).
+# The centre of a relocated patch (`grid_center`; RL, RLZ, RLR) is kept outside them as well: no
+# transform reads it, but without it the patch's position is lost.
 # Up to 1.5.1 `save_grid` wrote none of it, so a reloaded grid's transforms used a zero border.
 #
 # Everything is compared BITWISE: the arrays are stored exactly, `createGrid` rebuilds the same
@@ -328,6 +330,60 @@ const _SL_FOURIER = ("RL", "RLZ", "RLR", "SL", "SLZ", "SLR")
             GC.gc(); load_grid(f)
             @test _SL_SS._has_wavenumber_ahat(keep)       # a live grid's entry stays
             @test _sl_regular(keep) == _sl_regular(p)
+        end
+    end
+
+    # ── the centre of a relocated patch ─────────────────────────────────────────────────────
+    @testset "grid_center: $geom" for geom in ("RL", "RLZ", "RLR")
+        mg = _sl_multigrid(geom, :chain)
+        @testset "moved, coupled child and parent" begin
+            for p in mg.mpg.patches
+                relocate_grid!(p, (0.1, -0.2))
+                relocate_grid!(p, (0.05, 0.0))
+                c = (0.1 + 0.05, -0.2 + 0.0)
+                @test grid_center(p) == c
+                g2 = _sl_roundtrip(p)
+                @test grid_center(g2) === c
+                _sl_check(p, g2)
+                @test grid_center(_sl_roundtrip(g2)) === c           # a second generation
+                # the next move accumulates on it and gives the same patch
+                relocate_grid!(p, (-0.1, 0.1)); relocate_grid!(g2, (-0.1, 0.1))
+                @test grid_center(g2) === grid_center(p)
+                @test g2.spectral == p.spectral
+                @test grid_center(_sl_roundtrip(p)) === grid_center(p)
+            end
+        end
+        @testset "never moved; files without the centre" begin
+            g = createGrid(mg.mpg.patches[end].params)     # the outermost: no border condition
+            spectralTransform!(_sl_fill!(g))
+            mktempdir() do dir
+                f = joinpath(dir, "a.jld2"); save_grid(f, g)
+                @test jldopen(io -> io["grid_center"], f, "r") == [0.0, 0.0]
+                @test grid_center(load_grid(f)) === (0.0, 0.0)
+                # moved, but written by 1.5.0 or earlier: nothing in the file says so
+                relocate_grid!(g, (0.1, -0.2))
+                _sl_save_old(f, g)
+                logs, old = Test.collect_test_logs(() -> load_grid(f))
+                @test isempty(logs)
+                @test grid_center(old) === (0.0, 0.0)
+                @test old.spectral == g.spectral
+                # 1.2 as first written, with the border record and without the centre
+                jldopen(f, "r+") do io
+                    delete!(io, "format_version"); io["format_version"] = "1.2"
+                    io["border/status"] = "homogeneous"
+                end
+                logs, old = Test.collect_test_logs(() -> load_grid(f))
+                @test isempty(logs)
+                @test grid_center(old) === (0.0, 0.0)
+            end
+        end
+    end
+
+    @testset "grid_center: only grids that can be relocated record one ($geom)" for geom in ("R", "SL", "SLR")
+        g = _sl_multigrid(geom, :chain).mpg.patches[1]
+        mktempdir() do dir
+            f = joinpath(dir, "a.jld2"); save_grid(f, g)
+            @test !jldopen(io -> haskey(io, "grid_center"), f, "r")
         end
     end
 

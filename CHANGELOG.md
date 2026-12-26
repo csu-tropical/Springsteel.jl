@@ -22,21 +22,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now saved and restored, and the reloaded grid transforms bitwise as the saved one (same
   process; another process may choose other FFTW plans). Grids without such data are bitwise
   unchanged. New test file `save_load_border.jl` (group `multipatch`).
-  - File format 1.2: the 1.1 contents plus the groups `border` and `bounds`. Older Springsteel
-    versions read a new file as they read their own (the groups are ignored: zero border, no
-    warning).
+  - The centre of a relocated patch (`grid_center`; RL, RLZ, RLR) was lost in the same way: a
+    moved patch came back at `(0.0, 0.0)`. It is saved and restored too, and the next
+    `relocate_grid!` accumulates on it. No transform reads the centre.
+  - File format 1.2: the 1.1 contents plus the groups `border` and `bounds` and the key
+    `grid_center`. Older Springsteel versions read a new file as they read their own (the
+    additions are ignored: zero border, no warning).
   - Files of format 1.0/1.1 still load. They cannot say what the border was: if the grid has an
     R3X or R1T1X condition, `load_grid` warns and leaves it zero, to be set again from the parent.
     The new `grid_border_status(filename)` returns `:stored`, `:homogeneous` (nothing to store),
     `:unset` (the condition exists but no data had been given when the grid was saved) or
     `:unknown` (an older file of such a grid). Run-time bounds missing from an older file are not
-    detectable.
+    detectable, nor is a lost centre: it loads as `(0.0, 0.0)`, without a warning.
 - **The registries of per-grid state can be read while another task writes them.** The
   per-wavenumber borders and the centres were kept in plain `Dict`s without a lock: loading,
   coupling or relocating one grid in a task while another task transformed a different
   Fourier-azimuth grid could miss a border or crash. They are now copy-on-write: lookups take
   one atomic load, no lock and no allocation (transform times unchanged), and only adding or
   removing a grid's entry copies the table. One grid still belongs to one task at a time.
+- **`relocate_grid!` of a multigrid with `embedded_in` did not record the move of its outermost
+  patch**, whose `grid_center` stayed `(0.0, 0.0)` while the other patches' moved.
 - **Output only: `regularGridTransform` of a coupled (R3X-pinned) patch on RL, RLZ, RLR, SL,
   SLZ, SLR ignored each wavenumber's border coefficients.** These grids solve every
   wavenumber (and every vertical level) of a variable on the same few radial splines, so a

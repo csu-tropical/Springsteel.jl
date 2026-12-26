@@ -330,6 +330,9 @@
 
         outermost = mg.mpg.patches[end]
         @test !any(isnan, outermost.physical[:, 1, 1])
+        # every patch moved with the multigrid, the one filled from the outer grid included
+        @test all(p -> grid_center(p) == (8.0, 0.0), mg.mpg.patches)
+        @test grid_center(mg) == (8.0, 0.0)
     end
 
     @testset "Snap quantization" begin
