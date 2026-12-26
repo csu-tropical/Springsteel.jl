@@ -13,8 +13,53 @@
 #
 # Layout: _WN_AHAT_REGISTRY[objectid(grid)] = Dict(v => Matrix(ahat_len, n_slots))
 # where n_slots = 1 + 2*kDim, column 1 = k=0, columns 2k..2k+1 = k real/imag.
+#
+# Threads. Every transform of a Fourier-azimuth grid looks its entry up, some of them once per
+# wavenumber and level, while another task may be registering a DIFFERENT grid (a nested child
+# being loaded, coupled or relocated). A plain `Dict` must not be read during an insertion: the
+# lookup can miss the entry (a zero border, silently) or crash. The registry is therefore
+# copy-on-write: a table, once published, is never changed. A writer copies it under the lock,
+# changes the copy and publishes that; a reader takes the current table with one atomic load,
+# without a lock, a wait or an allocation. Entries come and go only when a grid is first
+# coupled, loaded, relocated or cleared, so the copies are rare.
+#
+# What this does not cover: the MATRIX of a grid's border is written in place, and so are its
+# splines' work arrays. One grid belongs to one task at a time: do not apply a payload to,
+# relocate or save a grid while another task transforms that same grid.
 
-const _WN_AHAT_REGISTRY = Dict{UInt, Dict{Int, Matrix{Float64}}}()
+"""
+    _GridRegistry{V}()
+
+A table `objectid(grid) => V` that any task may read while another adds or removes entries.
+Reads (`get`, `getindex`, `haskey`, `length`) take no lock and do not allocate; writes
+(`setindex!`, `delete!`, `_modify!`) copy the table under a lock.
+"""
+mutable struct _GridRegistry{V}
+    @atomic table::Dict{UInt, V}     # never mutated once stored here
+    const lock::ReentrantLock
+end
+_GridRegistry{V}() where {V} = _GridRegistry{V}(Dict{UInt, V}(), ReentrantLock())
+
+@inline _table(r::_GridRegistry) = @atomic :acquire r.table
+
+@inline Base.get(r::_GridRegistry, id::UInt, default) = get(_table(r), id, default)
+@inline Base.getindex(r::_GridRegistry, id::UInt)     = _table(r)[id]
+@inline Base.haskey(r::_GridRegistry, id::UInt)       = haskey(_table(r), id)
+Base.length(r::_GridRegistry) = length(_table(r))
+
+# `f!(d)` edits a private copy of the table, which then replaces it: several edits, one copy.
+function _modify!(f!, r::_GridRegistry)
+    lock(r.lock) do
+        d = copy(_table(r))
+        f!(d)
+        @atomic :release r.table = d
+    end
+    return r
+end
+Base.setindex!(r::_GridRegistry, x, id::UInt) = _modify!(d -> (d[id] = x), r)
+Base.delete!(r::_GridRegistry, id::UInt) = haskey(r, id) ? _modify!(d -> delete!(d, id), r) : r
+
+const _WN_AHAT_REGISTRY = _GridRegistry{Dict{Int, Matrix{Float64}}}()
 
 """
     _has_wavenumber_ahat(grid) -> Bool
@@ -44,21 +89,24 @@ For RLZ: `n_slots = b_kDim * (1 + 2*kDim)` (Chebyshev levels × wavenumber slots
 """
 function _set_wavenumber_ahat!(grid::SpringsteelGrid, v::Int, slot::Int,
                                ahat_vals::AbstractVector{Float64}, n_slots::Int)
-    id = objectid(grid)
-    buf = get(_WN_AHAT_REGISTRY, id, nothing)
-    if buf === nothing
-        buf = Dict{Int, Matrix{Float64}}()
-        _WN_AHAT_REGISTRY[id] = buf
-    end
-    M = get(buf, v, nothing)
-    if M === nothing
-        ahat_len = length(ahat_vals)
-        M = zeros(Float64, ahat_len, n_slots)
-        buf[v] = M
-    end
+    M = _wavenumber_ahat_matrix(grid, v)
+    M === nothing && (M = _add_wavenumber_ahat!(grid, v, length(ahat_vals), n_slots))
     @inbounds for i in eachindex(ahat_vals)
         M[i, slot + 1] = ahat_vals[i]
     end
+end
+
+# A zero matrix for variable `v` of `grid`, registered. The inner Dict is part of the published
+# table: replaced, not extended.
+function _add_wavenumber_ahat!(grid::SpringsteelGrid, v::Int, ahat_len::Int, n_slots::Int)
+    id = objectid(grid)
+    M = zeros(Float64, ahat_len, n_slots)
+    _modify!(_WN_AHAT_REGISTRY) do d
+        buf = haskey(d, id) ? copy(d[id]) : Dict{Int, Matrix{Float64}}()
+        buf[v] = M
+        d[id] = buf
+    end
+    return M
 end
 
 """

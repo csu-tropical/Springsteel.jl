@@ -12,7 +12,8 @@ const _RL_Grid  = SpringsteelGrid{CylindricalGeometry, <:SplineBasisArray, <:Fou
 const _RLZ_Grid_Reloc = SpringsteelGrid{CylindricalGeometry, <:SplineBasisArray, <:FourierBasisArray, <:ChebyshevBasisArray}
 const _RLR_Grid_Reloc = SpringsteelGrid{CylindricalGeometry, <:SplineBasisArray, <:FourierBasisArray, <:SplineBasisArray}
 
-const _GRID_CENTER_REGISTRY = Dict{UInt64, Tuple{Float64, Float64}}()
+# objectid(grid) => centre, for grids that have been moved.
+const _GRID_CENTER_REGISTRY = _GridRegistry{Tuple{Float64, Float64}}()
 
 """
     grid_center(grid) -> Tuple{Float64, Float64}

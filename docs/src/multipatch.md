@@ -322,6 +322,13 @@ each of its tiles; for an ordinary patch this composition is the identity.
     was fixed for `RL` and `RLR` in v1.1; it is the failure mode to suspect first if a
     nested run diverges from its single-grid control while the single-tile case matches.
 
+!!! note "Threads and the wavenumber registry"
+    Transforming one patch while other patches are being loaded, coupled or relocated in
+    other tasks is safe: a registry lookup takes no lock and never sees a half-written table.
+    One patch belongs to one task at a time, though. Its border values and spline work arrays
+    are written in place, so do not apply a payload to, relocate or save a patch while another
+    task transforms that same patch.
+
 ### Relaxing a child's border: the free-fit payload
 
 Applying the parent's payload every step *resets* the child's border trio to the parent's.

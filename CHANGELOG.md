@@ -31,6 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `:unset` (the condition exists but no data had been given when the grid was saved) or
     `:unknown` (an older file of such a grid). Run-time bounds missing from an older file are not
     detectable.
+- **The registries of per-grid state can be read while another task writes them.** The
+  per-wavenumber borders and the centres were kept in plain `Dict`s without a lock: loading,
+  coupling or relocating one grid in a task while another task transformed a different
+  Fourier-azimuth grid could miss a border or crash. They are now copy-on-write: lookups take
+  one atomic load, no lock and no allocation (transform times unchanged), and only adding or
+  removing a grid's entry copies the table. One grid still belongs to one task at a time.
 - **Output only: `regularGridTransform` of a coupled (R3X-pinned) patch on RL, RLZ, RLR, SL,
   SLZ, SLR ignored each wavenumber's border coefficients.** These grids solve every
   wavenumber (and every vertical level) of a variable on the same few radial splines, so a
