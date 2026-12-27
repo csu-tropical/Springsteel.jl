@@ -91,6 +91,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   R grids, RZ grids with R0 verticals and every problem without such a border are bitwise unchanged
   while the border stays the same. New test file `solver_border.jl` (group `solver_problem`).
+  - an R3X border on RZ together with a non-zero Chebyshev wall value or slope: the wall value was
+    imposed on top of the border's own, wrong near the border (0.64 on a field of 10);
+  - R3X and R1T1X data on the j and k splines (RR, RiRk, RRR) was ignored: solved as the homogeneous
+    condition, an error of up to the size of the field. It is now read at every solve, like a border
+    in i. Block systems, which cannot use it, throw an `ArgumentError` when they are solved with
+    non-zero data.
+- **`SpringsteelProblem` refuses RL, RLZ, RLR, SL, SLZ and SLR grids** with an `ArgumentError`, as does
+  `assemble_operator`. Their rings differ from radius to radius, and the solver took the first one for
+  all: a problem of 756 points was solved for 144, without an error. `operator_matrix` still works.
+- **`solve(prob).grid` can be passed to `gridTransform!`, as documented.** Its `spectral` held the
+  operator's coefficients in the operator's order, not the grid's B-coefficients, and the transform gave
+  a field of another size altogether; the border and wall data were missing too. `sol.coefficients` and
+  `sol.physical` are the same numbers as before, except that `sol.coefficients` on a grid with
+  `b_kDim < kDim` is no longer cut short. Code that read the operator's coefficients from
+  `sol.grid.spectral` has to read `sol.coefficients`. New test file `solution_grid.jl` (group
+  `solver_problem`).
+- **Tiles of SL, SLZ and SLR patches sit on the patch's rings.** Every tile but the last had fewer points
+  per ring than the patch and every tile but the first had other azimuths, so the tiles did not sum to the
+  patch's coefficients (7.6e-4 on 0.24). Results of tiled spherical runs change: more points in the inner
+  tiles, and `patchOffsetL` of a spherical tile is now such that `iDim + patchOffsetL` is the patch's
+  number of latitudes. Untiled patches and the cylindrical grids are bitwise unchanged. New test file
+  `spherical_tiles.jl` (group `tiling`).
+- **`interpolate_to_grid!` between two grids of one geometry takes `coordinate_map`**, as
+  `interpolate_to_grid` does, and a map between two R grids no longer throws. The guide's example of a map
+  used a matrix of points; a map takes the coordinates of one point.
 - **Output only: `regularGridTransform` of a coupled (R3X-pinned) patch on RL, RLZ, RLR, SL,
   SLZ, SLR ignored each wavenumber's border coefficients.** These grids solve every
   wavenumber (and every vertical level) of a variable on the same few radial splines, so a
