@@ -130,7 +130,7 @@ end
         tileTransform!(shared, t, phys, t.spectral)
         @test _cst_close(phys, ref)
 
-        # tiles: the inner ones carry fewer wavenumbers than the patch
+        # tiles: the inner ones of a cylinder carry fewer wavenumbers than the patch
         for nt in (2, 3)
             parts = map(calcTileSizes(g, nt)) do tile
                 _cst_dirty!(g, rng)
@@ -140,8 +140,7 @@ end
                 tileTransform!(shared, tile, p, tile.spectral)
                 p
             end
-            # (an inner tile of a spherical patch has rings of its own, with fewer points)
-            geom[1] == 'S' || @test _cst_close(reduce(vcat, parts), ref)
+            @test _cst_close(reduce(vcat, parts), ref)
         end
         _CST_SS._clear_wavenumber_ahat!(g)
     end

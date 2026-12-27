@@ -54,6 +54,13 @@ function _create_tile_from_patch(patch::SpringsteelGrid,
                                   iMin::Float64, iMax::Float64,
                                   num_cells::int, spectralIndexL::int,
                                   tile_num::int)
+    # Global mish offset of the tile. On a cylinder the ring index i' = patchOffsetL + r fixes the
+    # ring. On a sphere the colatitude does, scaled by the number of latitudes: there
+    # iDim + patchOffsetL is that number N (ring size 4 round(sin(θ) N), wavenumbers up to N) and
+    # has no other use, so a tile must have its patch's N, whichever latitudes it holds.
+    spherical = patch isa SpringsteelGrid{SphericalGeometry}
+    offset = spherical ? patch.params.patchOffsetL + (patch.params.num_cells - num_cells) * patch.params.mubar :
+                         patch.params.patchOffsetL + (spectralIndexL - 1) * patch.params.mubar
     tile_gp = SpringsteelGridParameters(
         geometry       = patch.params.geometry,
         iMin           = iMin,
@@ -92,8 +99,7 @@ function _create_tile_from_patch(patch::SpringsteelGrid,
         # patch-relative — it windows the tile into the patch spectral array —
         # while patchOffsetL carries the global mish offset. For ordinary
         # patches (patchOffsetL == 0) this reduces to the previous derivation.
-        patchOffsetL   = patch.params.patchOffsetL +
-                         (spectralIndexL - 1) * patch.params.mubar,
+        patchOffsetL   = offset,
         tile_num       = tile_num,
         i_weight       = patch.params.i_weight,
         wavenumber_cut = patch.params.wavenumber_cut,
@@ -101,7 +107,24 @@ function _create_tile_from_patch(patch::SpringsteelGrid,
         axis_regularity = patch.params.axis_regularity,
         max_ring_points = patch.params.max_ring_points,
         capped_ring_layout = patch.params.capped_ring_layout)
-    return createGrid(tile_gp)
+    tile = createGrid(tile_gp)
+    return spherical ? _with_patch_rings(tile, patch) : tile
+end
+
+# A spherical ring has 4 round(sin(θ) N) points. Where sin(θ) N is a half (θ = π/6 and odd N: 9 cells
+# on [0, π]), the last bit of θ decides the rounding, and a tile's θ, counted from its own iMin, can
+# differ from the patch's there. The patch's rings win. `tile` itself is returned when they agree.
+function _with_patch_rings(tile::SpringsteelGrid{SphericalGeometry}, patch::SpringsteelGrid{SphericalGeometry})
+    gp = tile.params
+    rings = view(patch.jbasis.data, (gp.spectralIndexL - 1) * gp.mubar .+ (1:gp.iDim), :)
+    size(rings) == size(tile.jbasis.data) &&
+        all(t.params.yDim == p.params.yDim for (t, p) in zip(tile.jbasis.data, rings)) && return tile
+    jDim = sum(r.params.yDim for r in view(rings, :, 1))
+    gp = _update_gp(gp; jDim = jDim, b_jDim = sum(1 + r.params.yDim ÷ 2 for r in view(rings, :, 1)))
+    levels = size(tile.physical, 1) ÷ tile.params.jDim
+    return typeof(tile)(gp, tile.ibasis, typeof(tile.jbasis)([Fourier.Fourier1D(r.params) for r in rings]),
+                        tile.kbasis, tile.spectral,
+                        zeros(Float64, jDim * levels, size(tile.physical, 2), size(tile.physical, 3)))
 end
 
 # ────────────────────────────────────────────────────────────────────────────
