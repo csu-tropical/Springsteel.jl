@@ -635,4 +635,36 @@ using Springsteel.CubicBSpline, Springsteel.Chebyshev
             backend = SVDLinearBackend(),
             preconditioner = :diag)
     end
+
+    # The rings of these grids differ from radius to radius, so the operator is no Kronecker
+    # product. The solver took the first ring for all: an RL problem of 756 points was solved for
+    # 144, and the solution written to the first 144 rows, without an error.
+    @testset "Fourier-azimuth grids are refused, $geom" for geom in ("RL", "RLZ", "RLR", "SL", "SLZ", "SLR")
+        k = geom[end] == 'Z' ? (kMin = 0.0, kMax = 1.0, kDim = 5) :
+            length(geom) == 3 ? (kMin = 0.0, kMax = 1.0, num_cells_k = 3) : (;)
+        g = createGrid(SpringsteelGridParameters(; geometry = geom, iMin = 0.0, iMax = 2.0, num_cells = 4,
+                                                 vars = Dict("u" => 1, "f" => 2), k...))
+        u, f = Field(g, "u"), Field(g, "f")
+        n = size(g.physical, 1)
+        @test_throws ArgumentError SpringsteelProblem(g, ∂ᵢ^2 * u => 1.0)
+        @test_throws ArgumentError SpringsteelProblem(g, ∂ᵢ^2 * u => :f)
+        @test_throws ArgumentError SpringsteelProblem(g, [∂ᵢ^2 * u => 1.0, ∂ᵢ^2 * f => 1.0])
+        @test_throws ArgumentError SpringsteelProblem(g; operator = zeros(n, n), rhs = zeros(n))
+        @test_throws ArgumentError SpringsteelProblem(g; cost = (x, p) -> sum(x), backend = OptimizationBackend(:LBFGS))
+        @test_throws ArgumentError assemble_from_equation(g, "u"; d_ii = 1.0)
+        err = try SpringsteelProblem(g, ∂ᵢ^2 * u => 1.0) catch e; e end
+        @test occursin(geom, err.msg) && occursin("rings", err.msg)
+        @test size(operator_matrix(g, :i, 2, "u"), 1) == g.params.iDim      # one direction is well defined
+    end
+
+    # What the error message recommends: one azimuthal wavenumber at a time on an R grid.
+    @testset "polar Poisson problem, wavenumber $k, on an R grid" for k in (0, 2)
+        g = createGrid(SpringsteelGridParameters(geometry = "R", iMin = 1.0, iMax = 3.0, num_cells = 40,
+            vars = Dict("u" => 1), BCL = Dict("u" => CubicBSpline.R1T0), BCR = Dict("u" => CubicBSpline.R1T0)))
+        r = vec(getGridpoints(g))
+        U = @. sin(π * (r - 1))
+        F = @. -π^2 * U + π * cos(π * (r - 1)) / r - k^2 * U / r^2
+        prob = SpringsteelProblem(g, (∂_x^2 + (1 ./ r) * ∂_x + (-k^2 ./ r .^ 2) * ∂_x^0) * Field(g, "u") => F)
+        @test maximum(abs, solve(prob).physical .- U) < 1e-3
+    end
 end

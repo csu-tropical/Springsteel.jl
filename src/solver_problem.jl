@@ -327,6 +327,7 @@ function SpringsteelProblem(grid::AbstractGrid,
                              eq::Pair{TypedOperator, <:Any};
                              backend::Union{AbstractSolverBackend, Symbol} = :auto,
                              preconditioner = :default)
+    _require_tensor_grid(grid)
     top  = eq.first
     rhs0 = eq.second
     isempty(top.terms) && throw(ArgumentError("Empty TypedOperator LHS"))
@@ -371,6 +372,7 @@ function SpringsteelProblem(grid::AbstractGrid,
                              eqs::Vector{<:Pair{TypedOperator,<:Any}};
                              backend::Union{AbstractSolverBackend, Symbol} = :auto,
                              preconditioner = :default)
+    _require_tensor_grid(grid)
     isempty(eqs) && throw(ArgumentError("Empty equation list"))
     backend_inst = _resolve_backend(backend, grid)
     backend_inst = _attach_preconditioner(backend_inst, preconditioner)

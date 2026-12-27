@@ -191,6 +191,10 @@ prob = SpringsteelProblem(grid, (∂_x^2 + ∂_y^2) * u => :rhs_var)
 prob = SpringsteelProblem(grid; operator=L, rhs=f)
 ```
 
+The grid must be a tensor product: the Cartesian geometries (R, RR, RZ, RiRk, RRR, and the purely
+Fourier and Chebyshev ones). RL, RLZ, RLR, SL, SLZ and SLR grids, whose rings differ in length,
+are refused with an `ArgumentError`.
+
 See also: [`solve`](@ref), [`solve!`](@ref), [`SpringsteelSolution`](@ref),
 [`assemble_operator`](@ref)
 """
@@ -238,6 +242,7 @@ function SpringsteelProblem(grid::AbstractGrid;
     cost::Union{Function, Nothing} = nothing,
     parameters::Dict{String, Any} = Dict{String, Any}(),
     backend::AbstractSolverBackend = LocalLinearBackend())
+    _require_tensor_grid(grid)
 
     # For linear backends with both operator and rhs supplied, build a
     # workspace on construction so `solve` and `solve!` share the v1.0
@@ -427,6 +432,18 @@ end
 # assemble_operator — Kronecker product assembly
 # ────────────────────────────────────────────────────────────────────────────
 
+# A Kronecker product needs the same j basis at every i. The rings of a Fourier-azimuth grid
+# differ in length, offset and wavenumbers from radius to radius; taking the first ring for all
+# of them gives a matrix for another, smaller grid (144 rows for the 756 points of a small RL).
+function _require_tensor_grid(grid::AbstractGrid)
+    grid.ibasis isa SplineBasisArray && grid.jbasis isa FourierBasisArray || return nothing
+    throw(ArgumentError(
+        "The solver does not support the $(grid.params.geometry) geometry: its rings have different " *
+        "numbers of points, and the operator is assembled as a tensor product of one basis per " *
+        "direction. An axisymmetric problem can be solved on an R, RZ or RiRk grid (with the 1/r " *
+        "terms as coefficients), another azimuthal wavenumber k on the same grid with its -k²/r² term."))
+end
+
 """
     assemble_operator(grid::AbstractGrid, terms::Vector{OperatorTerm}, var::String="") -> Matrix{Float64}
 
@@ -445,9 +462,14 @@ the sum of all terms.
 - `Matrix{Float64}`: Assembled operator of size `(N_phys, N_spec)` where
   `N_phys` and `N_spec` are the total physical and spectral dimensions
 
+# Throws
+- `ArgumentError` on RL, RLZ, RLR, SL, SLZ and SLR grids, whose rings differ from radius to
+  radius: their operator is not a Kronecker product
+
 See also: [`OperatorTerm`](@ref), [`operator_matrix`](@ref), [`assemble_from_equation`](@ref)
 """
 function assemble_operator(grid::AbstractGrid, terms::Vector{OperatorTerm}, var::String="")
+    _require_tensor_grid(grid)
     # Determine which dimensions are active
     i_active = !(grid.ibasis isa NoBasisArray)
     j_active = !(grid.jbasis isa NoBasisArray)

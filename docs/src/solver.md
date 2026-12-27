@@ -5,9 +5,8 @@ CurrentModule = Springsteel
 # Solver Framework
 
 The Springsteel solver framework assembles and solves linear boundary
-value problems on any supported grid geometry, using the grid's native
-basis (B-spline / Fourier / Chebyshev / mixed). It provides two usage
-styles depending on your needs:
+value problems using the grid's native basis (B-spline / Fourier /
+Chebyshev / mixed). It provides two usage styles depending on your needs:
 
 - a **declarative operator algebra DSL** (`(∂_x^2 + ∂_y^2) * u => :f`)
   that reads like the underlying mathematics and caches a workspace for
@@ -18,6 +17,16 @@ styles depending on your needs:
 
 Both styles flow through the same workspace-based solver path —
 they differ only in how the problem is constructed.
+
+!!! note "Supported geometries"
+    The operator is a tensor product of one basis per direction, so the solver
+    works on the Cartesian geometries: `R`, `RR`, `RZ`, `RiRk`, `RRR`, `L`, `LL`,
+    `LLZ`, `Z`, `ZZ`, `ZZZ`. On `RL`, `RLZ`, `RLR`, `SL`, `SLZ` and `SLR` every ring
+    has its own number of points; `SpringsteelProblem` refuses these grids with an
+    `ArgumentError`. (Up to v1.5.0 it accepted them and solved for the wrong
+    points.) An axisymmetric problem can be solved on `R`, `RZ` or `RiRk` with the
+    `1/r` terms as coefficients, another azimuthal wavenumber `k` with its
+    `-k²/r²` term as well.
 
 ## Quick start
 
@@ -83,7 +92,7 @@ Pair-based constructor.
 
 ```julia
 L = ∂_x^2 + ∂_y^2                     # 2D Cartesian Laplacian
-L = ∂_r^2 + (1/r) * ∂_r                # cylindrical radial Laplacian
+L = ∂_x^2 + (1 ./ r) * ∂_x            # radial Laplacian on an R grid whose x is the radius r
 L = α * ∂_x^2 + β * ∂_x + γ            # varying coefficients
 ```
 
@@ -121,6 +130,10 @@ these in geometry-agnostic code:
 | `∂_r`  | `d_r`     | —         | `:i`        | —         |
 | `∂_θ`  | `d_theta` | —         | `:j`        | `:i` (colatitude) |
 | `∂_λ`  | `d_lambda`| —         | `:j`        | `:j` (azimuth) |
+
+The cylindrical and spherical names belong to grids that the solver does not
+support (see the note above); in a problem, use `∂_x` and `∂_z`, or the generic
+atoms, also when the coordinate is a radius.
 
 Powers build second derivatives: `∂_x^2`, `∂_r^2`, etc. Products build
 mixed partials: `∂_x * ∂_y` is `∂²/∂x∂y`.

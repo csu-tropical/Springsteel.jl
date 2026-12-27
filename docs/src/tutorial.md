@@ -239,7 +239,7 @@ Build 2D operators by summing:
 
 ```julia
 L = ∂_x^2 + ∂_y^2                    # Cartesian Laplacian
-L = ∂_r^2 + (1/r) * ∂_r                # cylindrical radial Laplacian
+L = ∂_x^2 + (1 ./ r) * ∂_x            # radial Laplacian on an R grid whose x is the radius r
 prob = SpringsteelProblem(grid, L * u => :f)
 ```
 
