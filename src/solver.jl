@@ -289,7 +289,8 @@ grid, leaving the grid that was passed to `solve` untouched.
   wall value (they impose the homogeneous condition), content above the grid's truncation
   (`b_kDim < kDim`, or wavenumbers above the largest carried), and on RZ the remainder in
   the Chebyshev wall conditions, which the solver meets there in the least-squares sense
-  and the transforms exactly. `physical` is the solver's field in every case.
+  and the transforms exactly. An [`OptimizationBackend`](@ref) does not impose the grid's
+  boundary conditions, so its solution is changed where it violates them. `physical` is the solver's field in every case.
 - `var_idx`: slot of the primary solved variable in `grid.physical`
   (always `1` for single-field problems; for block systems, points at the
   first field — use `grid.physical[:, idx, 1]` with the block's own var dict
