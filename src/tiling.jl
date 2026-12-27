@@ -1726,9 +1726,14 @@ function splineTransform!(sharedSpectral::SharedArray{real}, tile::_SLGrid)
     kDim   = tile.params.iDim + tile.params.patchOffsetL
     nvars  = length(tile.params.vars)
 
+    # Each wavenumber's coupled border, as in the RL method above.
+    borders = _slot_borders(tile)
+
     for v in 1:nvars
+        M = _slot_border(borders, v)
         # k = 0 block
         k1 = 1;  k2 = b_iDim
+        _load_slot_ahat!(tile.ibasis.data[1, v], M, 0)
         tile.spectral[k1:k2, v] .= SAtransform(tile.ibasis.data[1, v],
                                                  view(sharedSpectral, k1:k2, v))
 
@@ -1737,10 +1742,12 @@ function splineTransform!(sharedSpectral::SharedArray{real}, tile::_SLGrid)
             p  = k * 2
             p1 = ((p - 1) * b_iDim) + 1
             p2 = p * b_iDim
+            _load_slot_ahat!(tile.ibasis.data[2, v], M, p)
             tile.spectral[p1:p2, v] .= SAtransform(tile.ibasis.data[2, v],
                                                      view(sharedSpectral, p1:p2, v))
             p1 = p * b_iDim + 1
             p2 = (p + 1) * b_iDim
+            _load_slot_ahat!(tile.ibasis.data[3, v], M, p + 1)
             tile.spectral[p1:p2, v] .= SAtransform(tile.ibasis.data[3, v],
                                                      view(sharedSpectral, p1:p2, v))
         end
@@ -1914,12 +1921,19 @@ function splineTransform!(sharedSpectral::SharedArray{real}, tile::_RLZGrid)
     kDim_wn = tile.params.iDim + tile.params.patchOffsetL
     nvars   = length(tile.params.vars)
 
+    # Each wavenumber's coupled border on every vertical level (slots as in gridTransform).
+    borders = _slot_borders(tile)
+    slots_per_z = 1 + 2 * kDim_wn
+
     for v in 1:nvars
+        M = _slot_border(borders, v)
         for z_b in 1:b_kDim
             r1 = (z_b - 1) * b_iDim * (1 + kDim_wn * 2) + 1
             r2 = r1 + b_iDim - 1
+            z_slot_base = (z_b - 1) * slots_per_z
 
             # k = 0 block
+            _load_slot_ahat!(tile.ibasis.data[1, v], M, z_slot_base + 0)
             tile.spectral[r1:r2, v] .= SAtransform(tile.ibasis.data[1, v],
                                                      view(sharedSpectral, r1:r2, v))
 
@@ -1928,10 +1942,12 @@ function splineTransform!(sharedSpectral::SharedArray{real}, tile::_RLZGrid)
                 p  = (k - 1) * 2
                 p1 = r2 + 1 + (p * b_iDim)
                 p2 = p1 + b_iDim - 1
+                _load_slot_ahat!(_wn_spline(tile.ibasis, 2, v, k), M, z_slot_base + 1 + p)
                 tile.spectral[p1:p2, v] .= SAtransform(_wn_spline(tile.ibasis, 2, v, k),
                                                          view(sharedSpectral, p1:p2, v))
                 p1 = p2 + 1
                 p2 = p1 + b_iDim - 1
+                _load_slot_ahat!(_wn_spline(tile.ibasis, 3, v, k), M, z_slot_base + 2 + p)
                 tile.spectral[p1:p2, v] .= SAtransform(_wn_spline(tile.ibasis, 3, v, k),
                                                          view(sharedSpectral, p1:p2, v))
             end
@@ -2114,12 +2130,19 @@ function splineTransform!(sharedSpectral::SharedArray{real}, tile::_SLZGrid)
     kDim_wn = tile.params.iDim + tile.params.patchOffsetL
     nvars   = length(tile.params.vars)
 
+    # Each wavenumber's coupled border on every vertical level (slots as in gridTransform).
+    borders = _slot_borders(tile)
+    slots_per_z = 1 + 2 * kDim_wn
+
     for v in 1:nvars
+        M = _slot_border(borders, v)
         for z_b in 1:b_kDim
             r1 = (z_b - 1) * b_iDim * (1 + kDim_wn * 2) + 1
             r2 = r1 + b_iDim - 1
+            z_slot_base = (z_b - 1) * slots_per_z
 
             # k = 0 block
+            _load_slot_ahat!(tile.ibasis.data[1, v], M, z_slot_base + 0)
             tile.spectral[r1:r2, v] .= SAtransform(tile.ibasis.data[1, v],
                                                      view(sharedSpectral, r1:r2, v))
 
@@ -2128,10 +2151,12 @@ function splineTransform!(sharedSpectral::SharedArray{real}, tile::_SLZGrid)
                 p  = (k - 1) * 2
                 p1 = r2 + 1 + (p * b_iDim)
                 p2 = p1 + b_iDim - 1
+                _load_slot_ahat!(tile.ibasis.data[2, v], M, z_slot_base + 1 + p)
                 tile.spectral[p1:p2, v] .= SAtransform(tile.ibasis.data[2, v],
                                                          view(sharedSpectral, p1:p2, v))
                 p1 = p2 + 1
                 p2 = p1 + b_iDim - 1
+                _load_slot_ahat!(tile.ibasis.data[3, v], M, z_slot_base + 2 + p)
                 tile.spectral[p1:p2, v] .= SAtransform(tile.ibasis.data[3, v],
                                                          view(sharedSpectral, p1:p2, v))
             end
@@ -2559,11 +2584,18 @@ function splineTransform!(sharedSpectral::SharedArray{real}, tile::_SLRGrid)
     kDim_wn = tile.params.iDim + tile.params.patchOffsetL
     nvars   = length(tile.params.vars)
 
+    # Each wavenumber's coupled border on every vertical level (slots as in gridTransform).
+    borders = _slot_borders(tile)
+    slots_per_z = 1 + 2 * kDim_wn
+
     for v in 1:nvars
+        M = _slot_border(borders, v)
         for z_b in 1:b_kDim
             r1 = (z_b - 1) * b_iDim * (1 + kDim_wn * 2) + 1
             r2 = r1 + b_iDim - 1
+            z_slot_base = (z_b - 1) * slots_per_z
 
+            _load_slot_ahat!(tile.ibasis.data[1, v], M, z_slot_base + 0)
             tile.spectral[r1:r2, v] .= SAtransform(tile.ibasis.data[1, v],
                                                      view(sharedSpectral, r1:r2, v))
 
@@ -2571,10 +2603,12 @@ function splineTransform!(sharedSpectral::SharedArray{real}, tile::_SLRGrid)
                 p  = (k - 1) * 2
                 p1 = r2 + 1 + (p * b_iDim)
                 p2 = p1 + b_iDim - 1
+                _load_slot_ahat!(tile.ibasis.data[2, v], M, z_slot_base + 1 + p)
                 tile.spectral[p1:p2, v] .= SAtransform(tile.ibasis.data[2, v],
                                                          view(sharedSpectral, p1:p2, v))
                 p1 = p2 + 1
                 p2 = p1 + b_iDim - 1
+                _load_slot_ahat!(tile.ibasis.data[3, v], M, z_slot_base + 2 + p)
                 tile.spectral[p1:p2, v] .= SAtransform(tile.ibasis.data[3, v],
                                                          view(sharedSpectral, p1:p2, v))
             end
@@ -3986,7 +4020,12 @@ function splineTransform!(sharedSpectral::SharedArray{real},
     kDim         = tile.params.iDim + tile.params.patchOffsetL
     nvars        = length(tile.params.vars)
 
+    # Each wavenumber's coupled border, as in the RL method above.
+    borders = _slot_borders(patch)
+
     for v in 1:nvars
+        M = _slot_border(borders, v)
+        _load_slot_ahat!(patch.ibasis.data[1, v], M, 0)
         patch.spectral[1:b_iDim_patch, v] .=
             SAtransform(patch.ibasis.data[1, v],
                         view(sharedSpectral, 1:b_iDim_patch, v))
@@ -3998,6 +4037,7 @@ function splineTransform!(sharedSpectral::SharedArray{real},
 
             pp1 = (p - 1) * b_iDim_patch + 1
             tp1 = (p - 1) * b_iDim_tile + 1
+            _load_slot_ahat!(patch.ibasis.data[2, v], M, p)
             patch.spectral[pp1:pp1+b_iDim_patch-1, v] .=
                 SAtransform(patch.ibasis.data[2, v],
                             view(sharedSpectral, pp1:pp1+b_iDim_patch-1, v))
@@ -4006,6 +4046,7 @@ function splineTransform!(sharedSpectral::SharedArray{real},
 
             pp1 = p * b_iDim_patch + 1
             tp1 = p * b_iDim_tile + 1
+            _load_slot_ahat!(patch.ibasis.data[3, v], M, p + 1)
             patch.spectral[pp1:pp1+b_iDim_patch-1, v] .=
                 SAtransform(patch.ibasis.data[3, v],
                             view(sharedSpectral, pp1:pp1+b_iDim_patch-1, v))
@@ -4032,15 +4073,23 @@ function splineTransform!(sharedSpectral::SharedArray{real},
     nblocks      = 1 + kDim_wn * 2
     nblocks_p    = 1 + patch_kDim * 2
 
+    # Each wavenumber's coupled border on every vertical level, counted in the PATCH's slots
+    # (see the RLR method).
+    borders = _slot_borders(patch)
+    slots_per_z = 1 + 2 * patch_kDim
+
     for v in 1:nvars
+        M = _slot_border(borders, v)
         for z_b in 1:b_kDim
             # z-level base indices (tile-local and patch-level)
             tr_base = (z_b - 1) * b_iDim_tile * nblocks
             pr_base = (z_b - 1) * b_iDim_patch * nblocks_p
+            z_slot_base = (z_b - 1) * slots_per_z
 
             # k = 0 block
             pr1 = pr_base + 1
             tr1 = tr_base + 1
+            _load_slot_ahat!(patch.ibasis.data[1, v], M, z_slot_base + 0)
             patch.spectral[pr1:pr1+b_iDim_patch-1, v] .=
                 SAtransform(patch.ibasis.data[1, v],
                             view(sharedSpectral, pr1:pr1+b_iDim_patch-1, v))
@@ -4054,6 +4103,7 @@ function splineTransform!(sharedSpectral::SharedArray{real},
                 # Real part
                 pp1 = pr_base + b_iDim_patch + p * b_iDim_patch + 1
                 tp1 = tr_base + b_iDim_tile + p * b_iDim_tile + 1
+                _load_slot_ahat!(_wn_spline(patch.ibasis, 2, v, k), M, z_slot_base + 1 + p)
                 patch.spectral[pp1:pp1+b_iDim_patch-1, v] .=
                     SAtransform(_wn_spline(patch.ibasis, 2, v, k),
                                 view(sharedSpectral, pp1:pp1+b_iDim_patch-1, v))
@@ -4063,6 +4113,7 @@ function splineTransform!(sharedSpectral::SharedArray{real},
                 # Imaginary part
                 pp1 = pp1 + b_iDim_patch
                 tp1 = tp1 + b_iDim_tile
+                _load_slot_ahat!(_wn_spline(patch.ibasis, 3, v, k), M, z_slot_base + 2 + p)
                 patch.spectral[pp1:pp1+b_iDim_patch-1, v] .=
                     SAtransform(_wn_spline(patch.ibasis, 3, v, k),
                                 view(sharedSpectral, pp1:pp1+b_iDim_patch-1, v))
@@ -4158,13 +4209,21 @@ function splineTransform!(sharedSpectral::SharedArray{real},
     nblocks      = 1 + kDim_wn * 2
     nblocks_p    = 1 + patch_kDim * 2
 
+    # Each wavenumber's coupled border on every vertical level, counted in the PATCH's slots
+    # (see the RLR method).
+    borders = _slot_borders(patch)
+    slots_per_z = 1 + 2 * patch_kDim
+
     for v in 1:nvars
+        M = _slot_border(borders, v)
         for z_b in 1:b_kDim
             tr_base = (z_b - 1) * b_iDim_tile * nblocks
             pr_base = (z_b - 1) * b_iDim_patch * nblocks_p
+            z_slot_base = (z_b - 1) * slots_per_z
 
             pr1 = pr_base + 1
             tr1 = tr_base + 1
+            _load_slot_ahat!(patch.ibasis.data[1, v], M, z_slot_base + 0)
             patch.spectral[pr1:pr1+b_iDim_patch-1, v] .=
                 SAtransform(patch.ibasis.data[1, v],
                             view(sharedSpectral, pr1:pr1+b_iDim_patch-1, v))
@@ -4176,6 +4235,7 @@ function splineTransform!(sharedSpectral::SharedArray{real},
 
                 pp1 = pr_base + b_iDim_patch + p * b_iDim_patch + 1
                 tp1 = tr_base + b_iDim_tile + p * b_iDim_tile + 1
+                _load_slot_ahat!(patch.ibasis.data[2, v], M, z_slot_base + 1 + p)
                 patch.spectral[pp1:pp1+b_iDim_patch-1, v] .=
                     SAtransform(patch.ibasis.data[2, v],
                                 view(sharedSpectral, pp1:pp1+b_iDim_patch-1, v))
@@ -4184,6 +4244,7 @@ function splineTransform!(sharedSpectral::SharedArray{real},
 
                 pp1 = pp1 + b_iDim_patch
                 tp1 = tp1 + b_iDim_tile
+                _load_slot_ahat!(patch.ibasis.data[3, v], M, z_slot_base + 2 + p)
                 patch.spectral[pp1:pp1+b_iDim_patch-1, v] .=
                     SAtransform(patch.ibasis.data[3, v],
                                 view(sharedSpectral, pp1:pp1+b_iDim_patch-1, v))
@@ -4210,15 +4271,23 @@ function splineTransform!(sharedSpectral::SharedArray{real},
     nblocks      = 1 + kDim_wn * 2
     nblocks_p    = 1 + patch_kDim * 2
 
+    # Each wavenumber's coupled border on every vertical level, counted in the PATCH's slots
+    # (see the RLR method).
+    borders = _slot_borders(patch)
+    slots_per_z = 1 + 2 * patch_kDim
+
     for v in 1:nvars
+        M = _slot_border(borders, v)
         for z_b in 1:b_kDim
             # z-level base indices (tile-local and patch-level)
             tr_base = (z_b - 1) * b_iDim_tile * nblocks
             pr_base = (z_b - 1) * b_iDim_patch * nblocks_p
+            z_slot_base = (z_b - 1) * slots_per_z
 
             # k = 0 block
             pr1 = pr_base + 1
             tr1 = tr_base + 1
+            _load_slot_ahat!(patch.ibasis.data[1, v], M, z_slot_base + 0)
             patch.spectral[pr1:pr1+b_iDim_patch-1, v] .=
                 SAtransform(patch.ibasis.data[1, v],
                             view(sharedSpectral, pr1:pr1+b_iDim_patch-1, v))
@@ -4232,6 +4301,7 @@ function splineTransform!(sharedSpectral::SharedArray{real},
                 # Real part
                 pp1 = pr_base + b_iDim_patch + p * b_iDim_patch + 1
                 tp1 = tr_base + b_iDim_tile + p * b_iDim_tile + 1
+                _load_slot_ahat!(patch.ibasis.data[2, v], M, z_slot_base + 1 + p)
                 patch.spectral[pp1:pp1+b_iDim_patch-1, v] .=
                     SAtransform(patch.ibasis.data[2, v],
                                 view(sharedSpectral, pp1:pp1+b_iDim_patch-1, v))
@@ -4241,6 +4311,7 @@ function splineTransform!(sharedSpectral::SharedArray{real},
                 # Imaginary part
                 pp1 = pp1 + b_iDim_patch
                 tp1 = tp1 + b_iDim_tile
+                _load_slot_ahat!(patch.ibasis.data[3, v], M, z_slot_base + 2 + p)
                 patch.spectral[pp1:pp1+b_iDim_patch-1, v] .=
                     SAtransform(patch.ibasis.data[3, v],
                                 view(sharedSpectral, pp1:pp1+b_iDim_patch-1, v))

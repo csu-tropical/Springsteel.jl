@@ -59,6 +59,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unchanged grid allocate as before and find their entry 3 to 7 times faster on grids of up to
   50 000 coefficients per variable (the same at 670 000). New test file
   `evaluate_border_cache.jl` (group `multipatch`).
+- **`splineTransform!` on a coupled (R3X) RLZ, SL, SLZ or SLR patch ignored each wavenumber's
+  border.** The B to A step of the tiled path solved every wavenumber and vertical level with
+  whatever `ahat` the shared radial spline last held; `tileTransform!` then gave fields that differed
+  from `gridTransform!` by up to the size of the field. Both methods (whole patch, patch and tile)
+  now load the border of each slot, as those of RL and RLR have done since 1.1, with one lookup per
+  call and no new allocation. RL, RLR and patches without a border are bitwise unchanged. New test
+  file `coupled_spline_transform.jl` (group `multipatch`).
 - **Output only: `regularGridTransform` of a coupled (R3X-pinned) patch on RL, RLZ, RLR, SL,
   SLZ, SLR ignored each wavenumber's border coefficients.** These grids solve every
   wavenumber (and every vertical level) of a variable on the same few radial splines, so a

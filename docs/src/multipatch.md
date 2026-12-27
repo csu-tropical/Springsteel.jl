@@ -319,8 +319,9 @@ each of its tiles; for an ordinary patch this composition is the identity.
     `apply_interface_payload!` registers must be reloaded for every wavenumber block. A
     transform that reuses one spline object across wavenumbers without reloading its
     `ahat` will silently carry the last-applied wavenumber's border on every mode. This
-    was fixed for `RL` and `RLR` in v1.1; it is the failure mode to suspect first if a
-    nested run diverges from its single-grid control while the single-tile case matches.
+    was fixed for `RL` and `RLR` in v1.1, and for `RLZ`, `SL`, `SLZ` and `SLR` in v1.5.1; it
+    is the failure mode to suspect first if a nested run diverges from its single-grid
+    control while the single-tile case matches.
 
 !!! note "Threads and the wavenumber registry"
     Transforming one patch while other patches are being loaded, coupled or relocated in
@@ -356,9 +357,7 @@ reproduces the free fit. The free fit uses every other parameter of the child's 
 other side's BC and border data); `free_sides = (:left, :right)` frees both sides of a child
 with two interfaces. On the tiled path, pass the patch's B-coefficients as `spectral` when
 `child.spectral` no longer holds them (the three-argument `splineTransform!` overwrites it
-with A-coefficients). The three-argument `RLZ` (and `SL`, `SLZ`, `SLR`) tile
-`splineTransform!` does not reload a child's per-wavenumber border data, for any payload;
-the `RL` and `RLR` ones do.
+with A-coefficients).
 
 ```@docs
 lerp_payload!
