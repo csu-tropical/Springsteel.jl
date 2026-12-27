@@ -120,6 +120,34 @@ _sb_problem(g, backend = :auto) =
         @test solve(prob).physical == second
     end
 
+    # A wall value prescribed on z together with the border in x. The wall rows of the system held
+    # the whole value, although the border already carries its part of it, so the solution was wrong
+    # near the border (0.64 for the first case). u = w(z) + a x² q(z), with q free of wall data.
+    @testset "RZ border with wall data $name, $backend" for (name, bot, top, w, q) in (
+                ("value, value",  "α0" => 1.5, "α0" => 0.7,  z -> 1.5 - 0.4z,         z -> z * (2 - z)),
+                ("value, zero",   "α0" => 1.5, "α0" => 0.0,  z -> 1.5 - 0.75z,        z -> z * (2 - z)),
+                ("slope, value",  "α1" => 0.8, "α0" => 1.0,  z -> 0.8z - 0.6,         z -> 4 - z^2),
+                ("slope, slope",  "α1" => 0.8, "α1" => -0.4, z -> 1 + 0.8z - 0.3z^2,  z -> z^2 * (3 - z)),
+                ("value, free",   "α0" => 1.5, "R0" => 0,    z -> 1.5 + z^3,          z -> z * exp(-z))),
+            backend in (:dense, :sparse)
+        g = createGrid(SpringsteelGridParameters(; geometry = "RZ", iMin = 1.0, iMax = 3.0, num_cells = 10,
+            vars = Dict("f" => 1, "u" => 2), kMin = 0.0, kMax = 2.0, kDim = 14, b_kDim = 14,
+            BCL = Dict("u" => _SB_CB.R3X, "f" => _SB_CB.R0), BCR = Dict("u" => _SB_CB.R3X, "f" => _SB_CB.R0),
+            BCB = Dict("u" => Dict(bot), "f" => _SB_CH.R0), BCT = Dict("u" => Dict(top), "f" => _SB_CH.R0)))
+        P, z = getGridpoints(g), g.kbasis.data[2].mishPoints
+        prob = _sb_problem(g, backend)       # before there is any border
+        for a in (1.0, -2.0)
+            for (side, x) in ((:left, 1.0), (:right, 3.0))
+                set_boundary_values!(g, side, "u", w.(z) .+ a * x^2 .* q.(z), 2a * x .* q.(z), 2a .* q.(z))
+            end
+            u = [w(p[2]) + a * p[1]^2 * q(p[2]) for p in eachrow(P)]
+            g.physical[:, 1, 1] .= u .- [0.2a * q(p[2]) for p in eachrow(P)]
+            solve!(prob)
+            @test maximum(abs, g.physical[:, 2, 1] .- u) < 1e-6
+            @test solve(_sb_problem(g, backend)).physical == g.physical[:, 2, 1]
+        end
+    end
+
     @testset "legacy operator form" begin
         g = _sb_grid("R", nothing)
         L = assemble_from_equation(g, "u"; d0 = 1.0, d_ii = -0.1)

@@ -291,6 +291,8 @@ mutable struct LocalLinearWorkspace
 
     bc_rows::Vector{Int}                  # global BC row indices (post-gamma)
     bc_values::Vector{Float64}            # matching BC values
+    bc_border_rows::Union{Nothing, Matrix{Float64}}    # BC rows on the full spectral space (see _border_bc_values!)
+    bc_rhs::Vector{Float64}               # BC values less the border's part of the constraint
 
     L_bc::Matrix{Float64}                 # post-gamma, post-BC operator
     factorization::Any                    # cached LU / QR
@@ -461,6 +463,11 @@ function _build_local_linear_workspace(grid::AbstractGrid,
         end
     end
 
+    bc_border_rows = ahat_total === nothing || isempty(bc_rows) ? nothing :
+                     _border_wall_rows(grid, var_idx, var, bc_rows, n_phys)
+    bc_rhs = copy(bc_values)
+    _border_bc_values!(bc_rhs, bc_values, bc_border_rows, ahat_total)
+
     # Cache factorisation (dispatched on backend)
     F = _factorize_operator(backend, L_bc)
 
@@ -472,7 +479,7 @@ function _build_local_linear_workspace(grid::AbstractGrid,
     return LocalLinearWorkspace(field, rhs_source, n_phys,
                                  L_base, gammaBC_T, M_eval_raw, M_eval,
                                  border, ahat_total, ahat_correction, phys_ahat,
-                                 bc_rows, bc_values,
+                                 bc_rows, bc_values, bc_border_rows, bc_rhs,
                                  L_bc, F,
                                  f_work, a_raw, phys_out)
 end
@@ -519,7 +526,18 @@ function _refresh_border!(ws::LocalLinearWorkspace, grid::AbstractGrid)
     ws.ahat_total = _build_ahat_total(grid, v, border)
     mul!(ws.ahat_correction, ws.L_base, ws.ahat_total)
     mul!(ws.phys_ahat, ws.M_eval_raw, ws.ahat_total)
+    _border_bc_values!(ws.bc_rhs, ws.bc_values, ws.bc_border_rows, ws.ahat_total)
     return nothing
+end
+
+# A wall condition constrains the whole field, border included; the unknowns are what is left
+# after the border is taken out. So the border's own wall value goes to the right-hand side.
+# `rows === nothing`: every prescribed value is zero, and so is the border's.
+_border_bc_values!(rhs, values, ::Nothing, ahat_total) = rhs
+function _border_bc_values!(rhs::Vector{Float64}, values::Vector{Float64},
+                            rows::Matrix{Float64}, ahat_total::Vector{Float64})
+    copyto!(rhs, values)
+    return mul!(rhs, rows, ahat_total, -1.0, 1.0)
 end
 
 # The hot path: stateful solve using cached workspace.
@@ -547,9 +565,9 @@ function _compute_local_linear!(prob::SpringsteelProblem, ws::LocalLinearWorkspa
         end
     end
 
-    # 3) Overwrite BC rows with cached BC values
+    # 3) Overwrite BC rows with the BC values (less the border's part)
     @inbounds for (idx, r) in enumerate(ws.bc_rows)
-        ws.f_work[r] = ws.bc_values[idx]
+        ws.f_work[r] = ws.bc_rhs[idx]
     end
 
     # 4) Backsolve (this is the only unavoidable cost)

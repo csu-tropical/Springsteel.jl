@@ -883,11 +883,18 @@ end
 # solver carries none) and without touching the grid's work arrays.
 _secondary_a_coeffs(sp::CubicBSpline.Spline1D, b::Vector{Float64}, ::Int) =
     sp.gammaBC' * (sp.pqFactor \ (sp.gammaBC * b))
-# A non-zero wall value is imposed by the solver's wall rows only; the CA projection knows the
-# homogeneous condition and would take the value out of the border.
-_secondary_a_coeffs(col::Chebyshev.Chebyshev1D, b::Vector{Float64}, n::Int) =
-    all(iszero, _chebyshev_bc_info(col)[2]) ? Chebyshev.CAtransform(col, b) :
-                                              [b; zeros(n - length(b))]
+# The CA projection knows the homogeneous wall conditions only. With a prescribed value it acts on
+# the difference from a profile `w` that has this value (or slope) at the walls. Every border row
+# has the same one: it does not depend on x, and the i-basis sums to one.
+function _secondary_a_coeffs(col::Chebyshev.Chebyshev1D, b::Vector{Float64}, n::Int)
+    rows, vals = _chebyshev_bc_info(col)
+    all(iszero, vals) && return Chebyshev.CAtransform(col, b)
+    bcs = [rows[i] == 1 ? col.params.BCB : col.params.BCT for i in eachindex(rows)]
+    C = reduce(vcat, [_basis_matrix(col, haskey(bcs[i], "α0") ? 0 : 1)[rows[i]:rows[i], :]
+                      for i in eachindex(rows)])
+    w = C \ vals
+    return w .+ Chebyshev.CAtransform(col, [b; zeros(n - length(b))] .- w)
+end
 # Fourier modes are both.
 _secondary_a_coeffs(::Any, b::Vector{Float64}, n::Int) =
     [b; zeros(max(0, n - length(b)))][1:n]
@@ -901,7 +908,14 @@ function _apply_all_bcs(grid::AbstractGrid, L::Matrix{Float64}, f::Vector{Float6
     if gammaBC_T !== nothing
         L = L * gammaBC_T
     end
+    _impose_wall_rows!(grid, L, f, gammaBC_T, var_idx, var)
+    return L, f, gammaBC_T
+end
 
+# Steps 2-4: put the Chebyshev wall conditions into `L` (columns folded with `gammaBC_T`, or the
+# full spectral space with `nothing`) and `f`.
+function _impose_wall_rows!(grid::AbstractGrid, L::Matrix{Float64}, f::Vector{Float64},
+                            gammaBC_T::Union{Nothing, Matrix{Float64}}, var_idx::Int, var::String)
     # Step 2: Build the full evaluation matrix (after gammaBC folding) for BC rows.
     # For Dirichlet BCs, boundary rows of L are replaced with the corresponding
     # rows of the evaluation matrix (so the constraint becomes: u(boundary) = bc_val).
@@ -971,8 +985,19 @@ function _apply_all_bcs(grid::AbstractGrid, L::Matrix{Float64}, f::Vector{Float6
                                      didx, local_row, bc_val, phys_dims, is_neumann)
         end
     end
+    return nothing
+end
 
-    return L, f, gammaBC_T
+# The wall conditions `rows` on the FULL spectral space, or `nothing` when they all prescribe zero:
+# the border satisfies those by itself (`_secondary_a_coeffs`).
+function _border_wall_rows(grid::AbstractGrid, var_idx::Int, var::String, rows::Vector{Int}, n::Int)
+    any(zip((grid.ibasis, grid.jbasis, grid.kbasis), (:i, :j, :k))) do (ba, dim)
+        ba isa ChebyshevBasisArray &&
+            any(!iszero, _chebyshev_bc_info(_get_basis_object(grid, dim, var_idx))[2])
+    end || return nothing
+    L = zeros(size(assemble_operator(grid, [OperatorTerm(0, 0, 0, nothing)], var)))
+    _impose_wall_rows!(grid, L, zeros(n), nothing, var_idx, var)
+    return L[rows, :]
 end
 
 # Build a derivative evaluation matrix for a specific dimension in the Kronecker product.
