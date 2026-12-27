@@ -219,12 +219,24 @@ _sb_problem(g, backend = :auto) =
         same(ws, g) = @allocated _SB_SS._refresh_border!(ws, g)
         same(ws, g)
         @test same(ws, g) == 0
+    end
 
-        # a block system says that it cannot, once there is data (in x: when it is built)
-        if xname == "free"
-            eqs = [(1.0 * ∂_x^0 - 0.1 * ∂_x^2) * Field(g, "u") => 1.0]
-            err = try solve!(SpringsteelProblem(g, eqs; backend = :sparse)); nothing catch e; e end
-            @test err isa ArgumentError
+    # A block system has to be square, on splines: one point per cell and three conditions per
+    # direction. It says that it cannot use the data, once there is any.
+    @testset "block system with data on j" begin
+        b(l) = Dict("u" => l, "f" => _SB_CB.R3)
+        g = createGrid(SpringsteelGridParameters(geometry = "RR", iMin = 0.0, iMax = 1.0, num_cells = 6, mubar = 1,
+            jMin = 0.0, jMax = 1.0, num_cells_j = 5, vars = Dict("f" => 1, "u" => 2),
+            BCL = b(_SB_CB.R3), BCR = Dict("u" => _SB_CB.R0, "f" => _SB_CB.R0),
+            BCD = b(_SB_CB.R3X), BCU = Dict("u" => _SB_CB.R0, "f" => _SB_CB.R0)))
+        u, f = Field(g, "u"), Field(g, "f")
+        prob = SpringsteelProblem(g, [1.0 * ∂_x^0 * u => 1.0, 1.0 * ∂_x^0 * f => 2.0])
+        solve!(prob)                                     # zero data: the homogeneous condition
+        @test all(isfinite, g.physical[:, :, 1])
+        _SB_CB.set_ahat_r3x!(g.jbasis.data[2, 2], 1.0, 0.0, 0.0, :left)
+        for go in (solve, solve!)
+            err = try go(prob); nothing catch e; e end
+            @test err isa ArgumentError && occursin("on the j or k direction", err.msg)
         end
     end
 
