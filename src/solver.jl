@@ -281,8 +281,15 @@ grid, leaving the grid that was passed to `solve` untouched.
 
 # Fields
 - `grid`: narrowed solution grid — an independent copy that only holds the
-  solved variable(s). Can be passed directly to `gridTransform!`,
-  `evaluate_unstructured`, `write_grid`, etc.
+  solved variable(s), with the solution in `physical[:, :, 1]`, its spectral (B-)
+  coefficients in `spectral`, and the inhomogeneous spline data (R3X, R1T1X) of the
+  source grid. Can be passed directly to `gridTransform!` (which adds the
+  derivatives), `evaluate_unstructured`, `write_grid`, etc. `gridTransform!` gives the
+  solution back up to what the transforms cannot hold: a prescribed non-zero Chebyshev
+  wall value (they impose the homogeneous condition), content above the grid's truncation
+  (`b_kDim < kDim`, or wavenumbers above the largest carried), and on RZ the remainder in
+  the Chebyshev wall conditions, which the solver meets there in the least-squares sense
+  and the transforms exactly. `physical` is the solver's field in every case.
 - `var_idx`: slot of the primary solved variable in `grid.physical`
   (always `1` for single-field problems; for block systems, points at the
   first field — use `grid.physical[:, idx, 1]` with the block's own var dict
@@ -294,9 +301,10 @@ grid, leaving the grid that was passed to `solve` untouched.
 For backward compatibility and ergonomic access:
 
 - `sol.physical` → `@view grid.physical[:, var_idx, 1]`
-- `sol.coefficients` → `@view grid.spectral[:, var_idx]`
-
-These are views into the owned solution grid, so no data is duplicated.
+- `sol.coefficients` → the solution as unknowns of the operator: the (A-)coefficients `a`
+  with `assemble_operator(grid, terms, var) * a` the operator applied to it. They differ from
+  the B-coefficients in `grid.spectral`, in value and in order (the last direction is the
+  fastest here, the first one there).
 
 See also: [`solve`](@ref), [`SpringsteelProblem`](@ref)
 """
@@ -304,7 +312,11 @@ struct SpringsteelSolution{G <: AbstractGrid}
     grid::G
     var_idx::Int
     converged::Bool
+    a_coefficients::Matrix{Float64}      # one column per variable of `grid`
 end
+
+SpringsteelSolution(grid::AbstractGrid, var_idx::Int, converged::Bool) =
+    SpringsteelSolution(grid, var_idx, converged, grid.spectral)
 
 function Base.getproperty(sol::SpringsteelSolution, name::Symbol)
     if name === :physical
@@ -312,9 +324,8 @@ function Base.getproperty(sol::SpringsteelSolution, name::Symbol)
         vi = getfield(sol, :var_idx)
         return @view g.physical[:, vi, 1]
     elseif name === :coefficients
-        g = getfield(sol, :grid)
         vi = getfield(sol, :var_idx)
-        return @view g.spectral[:, vi]
+        return @view getfield(sol, :a_coefficients)[:, vi]
     else
         return getfield(sol, name)
     end
@@ -323,6 +334,50 @@ end
 function Base.propertynames(::SpringsteelSolution, private::Bool=false)
     return (:grid, :var_idx, :converged, :physical, :coefficients)
 end
+
+# The solution grid of `source`'s variables `names`, from their operator (A-)coefficients, one
+# column each. `sol_grid.physical` is the caller's to fill.
+function _solution(sol_grid::AbstractGrid, source::AbstractGrid, names::Vector{String},
+                   A::Matrix{Float64}, converged::Bool)
+    for (v, name) in enumerate(names)
+        _copy_spline_data!(sol_grid, v, source, source.params.vars[name])
+        sol_grid.spectral[:, v] .= _grid_spectral(sol_grid, v, A[:, v])
+    end
+    return SpringsteelSolution(sol_grid, 1, converged, A)
+end
+
+# The border and wall data the transforms add to variable `v`
+function _copy_spline_data!(dst::AbstractGrid, v::Int, src::AbstractGrid, w::Int)
+    for (to, from) in ((dst.ibasis, src.ibasis), (dst.jbasis, src.jbasis), (dst.kbasis, src.kbasis))
+        to isa SplineBasisArray || continue
+        for (a, b) in zip(selectdim(to.data, ndims(to.data), v), selectdim(from.data, ndims(from.data), w))
+            a.ahat .= b.ahat
+        end
+        isempty(from.wall_du) || (to.wall_du[:, v, :, :] .= view(from.wall_du, :, w, :, :))
+    end
+    return nothing
+end
+
+# Operator unknowns -> `grid.spectral` layout: the B-coefficients whose B -> A step gives `a` back,
+# direction by direction, and the first direction fastest.
+function _grid_spectral(grid::AbstractGrid, v::Int, a::Vector{Float64})
+    M = [_b_from_a(_get_basis_object(grid, d, v)) for (d, ba) in
+         ((:i, grid.ibasis), (:j, grid.jbasis), (:k, grid.kbasis)) if !(ba isa NoBasisArray)]
+    X = reshape(a, reverse(size.(M, 2))...)          # last direction first
+    N = length(M)
+    for (d, m) in enumerate(M)                       # direction d is always the last dimension left
+        sz = size(X)
+        X = reshape(X, :, sz[end]) * m'
+        X = reshape(permutedims(X), size(m, 1), sz[1:end-1]...)
+    end
+    return vec(permutedims(X, ntuple(d -> N + 1 - d, N)))
+end
+
+# Splines: `pq` is the full mass-plus-filter matrix, and the solve with the boundary conditions
+# undoes it for any `a` that satisfies them. The others are truncated.
+_b_from_a(sp::CubicBSpline.Spline1D) = Matrix(sp.pq)
+_b_from_a(col::Chebyshev.Chebyshev1D) = Matrix{Float64}(I, col.params.bDim, col.params.zDim)
+_b_from_a(ring::Fourier.Fourier1D) = Matrix{Float64}(I, ring.params.bDim, size(Fourier.dft_matrix(ring), 2))
 
 # ────────────────────────────────────────────────────────────────────────────
 # operator_matrix — extract 1D basis matrix for a given dimension

@@ -255,8 +255,9 @@ Both entry points work with every linear backend
 SpringsteelSolution
 ```
 
-`sol.physical` and `sol.coefficients` are views into the owned solution
-grid — no data is duplicated inside the Solution itself. `sol.grid` can
+`sol.physical` is a view into the owned solution grid. `sol.coefficients` are
+the coefficients of the operator's own basis; `sol.grid.spectral` holds the
+grid's B-coefficients, which are other numbers. `sol.grid` can
 be passed directly to downstream operations like
 [`gridTransform!`](@ref), [`evaluate_unstructured`](@ref),
 [`regularGridTransform`](@ref), or [`write_grid`](@ref).
@@ -406,7 +407,9 @@ them at problem construction time:
   constraint into the operator, reducing the system size by the BC rank.
 - **Chebyshev** — the boundary row of the assembled operator is replaced
   with an evaluation or derivative constraint row; the RHS at that row
-  is overwritten with the BC value.
+  is overwritten with the BC value. On `RZ` the system has more rows than
+  unknowns, so these rows are met in the least-squares sense only: closely for a
+  right-hand side that agrees with the conditions, visibly for one that does not.
 - **Fourier** — periodic by construction; no modification.
 
 The *values* of an R3X border (from [`set_boundary_values!`](@ref) or a parent

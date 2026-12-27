@@ -894,18 +894,12 @@ function _solve_to_snapshot(prob::SpringsteelProblem, ws::LocalLinearWorkspace)
     sol_grid = _subgrid_for_solution(prob.grid, [var_name])
     _writeback_local_linear!(sol_grid, ws, 1)
 
-    # Reconstruct full-spectral coefficients (unfold gammaBC + ahat) and
-    # write them into the solution grid's spectral slot so `sol.coefficients`
-    # views match what legacy `solve` used to return.
+    # Reconstruct the full operator coefficients (unfold gammaBC + ahat)
     a = ws.gammaBC_T === nothing ? copy(ws.a_raw) : ws.gammaBC_T * ws.a_raw
     if ws.ahat_total !== nothing
         a .+= ws.ahat_total
     end
-    @inbounds for r in 1:size(sol_grid.spectral, 1)
-        sol_grid.spectral[r, 1] = a[r]
-    end
-
-    return SpringsteelSolution(sol_grid, 1, true)
+    return _solution(sol_grid, prob.grid, [var_name], reshape(a, :, 1), true)
 end
 
 function _solve_to_snapshot(prob::SpringsteelProblem, ws::BlockLinearWorkspace)
@@ -915,17 +909,13 @@ function _solve_to_snapshot(prob::SpringsteelProblem, ws::BlockLinearWorkspace)
     sol_grid = _subgrid_for_solution(prob.grid, var_names)
     _writeback_block_linear!(sol_grid, ws, collect(1:length(var_names)))
 
-    # Per-unknown spectral reconstruction. Block systems don't currently
+    # Per-unknown coefficient reconstruction. Block systems don't currently
     # support R3X ahat, and gammaBC is per-unknown.
-    for j in 1:ws.n_eq
-        cols = (ws.col_offsets[j] + 1):ws.col_offsets[j+1]
-        @views a_j_reduced = ws.a_raw[cols]
+    A = map(1:ws.n_eq) do j
+        a_j_reduced = ws.a_raw[(ws.col_offsets[j] + 1):ws.col_offsets[j+1]]
         gT = ws.gammaBC_Ts[j]
-        a_j_full = gT === nothing ? Vector{Float64}(a_j_reduced) : gT * a_j_reduced
-        @inbounds for r in 1:length(a_j_full)
-            sol_grid.spectral[r, j] = a_j_full[r]
-        end
+        gT === nothing ? a_j_reduced : gT * a_j_reduced
     end
 
-    return SpringsteelSolution(sol_grid, 1, true)
+    return _solution(sol_grid, prob.grid, var_names, reduce(hcat, reshape.(A, :, 1)), true)
 end

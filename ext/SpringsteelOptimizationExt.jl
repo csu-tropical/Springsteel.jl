@@ -53,11 +53,7 @@ function Springsteel.solve(prob::SpringsteelProblem{OptimizationBackend})
     @inbounds for r in 1:length(phys)
         sol_grid.physical[r, 1, 1] = phys[r]
     end
-    @inbounds for r in 1:length(a)
-        sol_grid.spectral[r, 1] = a[r]
-    end
-
-    return Springsteel.SpringsteelSolution(sol_grid, 1, converged)
+    return Springsteel._solution(sol_grid, grid, [var_name], reshape(collect(Float64, a), :, 1), converged)
 end
 
 end # module

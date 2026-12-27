@@ -222,12 +222,12 @@ have a specific reason not to.
 
 `solve` is the non-mutating twin — it writes the result into an
 independent narrowed grid and returns a [`SpringsteelSolution`](@ref)
-whose `physical` and `coefficients` are views into that grid:
+with the solution in `physical` and `coefficients`:
 
 ```julia
 sol = solve(prob)
 sol.physical         # view over the solution values
-sol.coefficients     # view over the spectral coefficients
+sol.coefficients     # the coefficients of the operator's basis
 sol.grid             # independent SpringsteelGrid — pass to write_grid, etc.
 ```
 
