@@ -66,6 +66,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now load the border of each slot, as those of RL and RLR have done since 1.1, with one lookup per
   call and no new allocation. RL, RLR and patches without a border are bitwise unchanged. New test
   file `coupled_spline_transform.jl` (group `multipatch`).
+- **`interpolate_to_grid` / `interpolate_to_grid!` between two grids of the same geometry, without a
+  `coordinate_map`:**
+  - RL to RL and SL to SL threw a `BoundsError` (they were sent to the RR path); they now go through
+    `evaluate_unstructured`, as RLZ, RLR, SLZ and SLR do, and see a coupled source's border;
+  - RRR to RRR read the radial splines with the j and k modes exchanged: wrong for a source with an
+    inhomogeneous border (error of 224 on a field of size 13), unnoticed without one;
+  - RR, RZ and RRR threw a `DomainError` for a target that reaches past the source, whatever
+    `out_of_bounds` said; the documented `NaN` or fill value is now returned.
+
+  Other results are bitwise unchanged. New test file `same_geometry_interpolation.jl` (group
+  `interpolation`).
 - **Output only: `regularGridTransform` of a coupled (R3X-pinned) patch on RL, RLZ, RLR, SL,
   SLZ, SLR ignored each wavenumber's border coefficients.** These grids solve every
   wavenumber (and every vertical level) of a variable on the same few radial splines, so a

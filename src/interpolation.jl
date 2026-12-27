@@ -990,7 +990,14 @@ function interpolate_to_grid(source::SpringsteelGrid{G,I,J,K},
     if i_active && !j_active && !k_active
         _interpolate_1d!(result, source, target, matched, out_of_bounds)
     elseif i_active && j_active && !k_active
-        _interpolate_2d_ij!(result, source, target, matched, out_of_bounds)
+        # `_interpolate_2d_ij!` assumes the tensor layout of RR: one i-spline per j-mode and
+        # one j-axis for every i. RL and SL have three shared radial splines (each
+        # wavenumber's border in the registry) and rings of different length.
+        if source.jbasis isa FourierBasisArray
+            _interpolate_via_unstructured!(result, source, target, matched, out_of_bounds)
+        else
+            _interpolate_2d_ij!(result, source, target, matched, out_of_bounds)
+        end
     elseif i_active && !j_active && k_active
         # `_interpolate_2d_ik!` is the RZ (Chebyshev k) tensor path. A spline k (RiRk) goes
         # through `evaluate_unstructured`, which carries the RiRk transform's positivity
@@ -1139,8 +1146,10 @@ function _interpolate_2d_ij!(result::Matrix{Float64},
 
     # Bounds checking for spline dimensions
     i_mask = _check_bounds_1d(sgp.iMin, sgp.iMax, t_i_pts)
+    clamp!(t_i_pts, sgp.iMin, sgp.iMax)      # masked points: evaluable, then overwritten
     j_is_spline = source.jbasis isa SplineBasisArray
     j_mask = j_is_spline ? _check_bounds_1d(sgp.jMin, sgp.jMax, t_j_pts) : trues(n_j)
+    j_is_spline && clamp!(t_j_pts, sgp.jMin, sgp.jMax)
 
     for (sname, tname) in matched
         sv = sgp.vars[sname]
@@ -1193,7 +1202,9 @@ function _interpolate_2d_ik!(result::Matrix{Float64},
     n_k = length(t_k_pts)
 
     i_mask = _check_bounds_1d(sgp.iMin, sgp.iMax, t_i_pts)
+    clamp!(t_i_pts, sgp.iMin, sgp.iMax)      # masked points: evaluable, then overwritten
     k_mask = _check_bounds_1d(sgp.kMin, sgp.kMax, t_k_pts)
+    clamp!(t_k_pts, sgp.kMin, sgp.kMax)
 
     for (sname, tname) in matched
         sv = sgp.vars[sname]
@@ -1255,10 +1266,13 @@ function _interpolate_3d!(result::Matrix{Float64},
     n_k = length(t_k_pts)
 
     i_mask = _check_bounds_1d(sgp.iMin, sgp.iMax, t_i_pts)
+    clamp!(t_i_pts, sgp.iMin, sgp.iMax)      # masked points: evaluable, then overwritten
     j_is_spline = source.jbasis isa SplineBasisArray
     j_mask = j_is_spline ? _check_bounds_1d(sgp.jMin, sgp.jMax, t_j_pts) : trues(n_j)
+    j_is_spline && clamp!(t_j_pts, sgp.jMin, sgp.jMax)
     k_is_spline = source.kbasis isa SplineBasisArray
     k_mask = k_is_spline ? _check_bounds_1d(sgp.kMin, sgp.kMax, t_k_pts) : trues(n_k)
+    k_is_spline && clamp!(t_k_pts, sgp.kMin, sgp.kMax)
 
     for (sname, tname) in matched
         sv = sgp.vars[sname]
@@ -1269,7 +1283,10 @@ function _interpolate_3d!(result::Matrix{Float64},
         for jk in 1:(b_jDim * b_kDim)
             r1 = (jk - 1) * b_iDim + 1
             r2 = r1 + b_iDim - 1
-            sp = _get_ibasis_3d(source, jk, sv)
+            # `jk` counts spectral blocks, j fastest; `_get_ibasis_3d` counts k fastest. Each
+            # mode's i-spline carries that mode's own border.
+            kz, jl = divrem(jk - 1, b_jDim)
+            sp = _get_ibasis_3d(source, jl * b_kDim + kz + 1, sv)
             sp.b .= view(source.spectral, r1:r2, sv)
             SAtransform!(sp)
             SItransform(sp, t_i_pts, view(ibuf, :, jk))

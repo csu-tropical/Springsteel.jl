@@ -181,8 +181,10 @@ When source and target grids share the same `{G, I, J, K}` parameters
 (same geometry, same basis types), interpolation reuses the basis
 evaluation machinery directly — there are no coordinate transformations
 needed. The source's spectral coefficients are evaluated at the
-target's gridpoints via tensor-product B-spline / Fourier / Chebyshev
-basis matrices.
+target's gridpoints: direction by direction on the Cartesian grids, and
+through [`evaluate_unstructured`](@ref) on the Fourier-azimuth grids
+(`RL`, `RLZ`, `RLR`, `SL`, `SLZ`, `SLR`), whose rings have different
+lengths, and on `RiRk`. The border of a coupled source is honoured.
 
 ```@docs
 interpolate_to_grid
@@ -197,7 +199,7 @@ Out-of-bounds handling is controlled by `out_of_bounds`:
 | Value        | Behaviour                                 |
 |:-------------|:------------------------------------------|
 | `:nan`       | (default) fill OOB target points with NaN |
-| `:error`     | throw an `ArgumentError`                  |
+| `:error`     | throw a `DomainError`                     |
 | `<Number>`   | fill OOB points with the given constant   |
 
 Variable matching is by name — the intersection of source and target
