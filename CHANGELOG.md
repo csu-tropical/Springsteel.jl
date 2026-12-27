@@ -42,6 +42,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removing a grid's entry copies the table. One grid still belongs to one task at a time.
 - **`relocate_grid!` of a multigrid with `embedded_in` did not record the move of its outermost
   patch**, whose `grid_center` stayed `(0.0, 0.0)` while the other patches' moved.
+- **`evaluate_unstructured`, `evaluate_grid_points` and `interpolate_to_grid` could return old
+  values** on RL, RLZ, RLR, SL, SLZ and SLR. Their radial solves are cached per grid and
+  variable, and the cache was validated by a hash of the spectral column alone. Two changes went
+  unseen:
+  - a changed border (a payload applied to a coupled child, its removal, or `ahat` set on the
+    splines) with the same spectral coefficients: the evaluation used the old border (0.0015
+    instead of 0.60 near the border of an RL child). `gridTransform!` was right;
+  - a changed spectral coefficient of a column of 8192 or more, coupled or not: Base's `hash`
+    reads only a sample of such an array (on an RLR grid with 18 239 coefficients, 191 of 286
+    single-coefficient changes tried were missed). A transform that changes every coefficient was
+    always seen.
+
+  An entry now keeps the spectral column and the border it was solved from and is used only while
+  both are the same bit for bit. Nothing has to be invalidated by the caller. Evaluations of an
+  unchanged grid allocate as before and find their entry 3 to 7 times faster on grids of up to
+  50 000 coefficients per variable (the same at 670 000). New test file
+  `evaluate_border_cache.jl` (group `multipatch`).
 - **Output only: `regularGridTransform` of a coupled (R3X-pinned) patch on RL, RLZ, RLR, SL,
   SLZ, SLR ignored each wavenumber's border coefficients.** These grids solve every
   wavenumber (and every vertical level) of a variable on the same few radial splines, so a

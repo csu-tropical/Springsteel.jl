@@ -283,12 +283,16 @@ evaluation (B-spline evaluation errors on out-of-domain inputs), and
 the returned values at those rows follow the `out_of_bounds` policy
 (`:nan` by default).
 
-Per-call caching of the γ-folded `ahat` stripes keeps repeated
-evaluations against the same spectral state allocation-free — `RL`
-interpolation allocations dropped from 25 MB to 494 kB between v0.2 and
-v1.0, and `RLZ` from 27 MB to 75 kB, via this cache. You don't need to
-manage it; it keys on `(objectid, variable)` and invalidates on the
-spectral column hash changing.
+The radial solves of the Fourier-azimuth grids (`RL`, `RLZ`, `RLR`, `SL`, `SLZ`,
+`SLR`) are cached per grid and variable, so evaluating an unchanged grid again
+does not repeat them (`RL` interpolation allocations dropped from 25 MB to
+494 kB between v0.2 and v1.0, and `RLZ` from 27 MB to 75 kB). You don't need to
+manage the cache: an entry keeps a copy of the spectral column and of the
+coupled border it was solved from, and is used only while both are unchanged,
+bit for bit. (Up to v1.5.0 only a hash of the spectral column was compared: a
+border changed after an evaluation, or some changes to a column of 8192
+coefficients or more, returned the old values.) An entry takes two to three
+times the memory of the variable's spectral column.
 
 ## Coordinate transforms
 
