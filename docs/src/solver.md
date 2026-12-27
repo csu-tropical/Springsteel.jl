@@ -395,6 +395,12 @@ them at problem construction time:
   is overwritten with the BC value.
 - **Fourier** — periodic by construction; no modification.
 
+The *values* of an R3X border (from [`set_boundary_values!`](@ref) or a parent
+patch, see [Multi-Patch Grids](multipatch.md)) are data, like the right-hand
+side: `solve!` and `solve` use what the grid holds at that moment, so a child
+patch's problem can be built once and solved after every new border. The
+corrections derived from the border are recomputed only when it has changed.
+
 For the full BC specification syntax see
 [Boundary Conditions](boundary_conditions.md).
 

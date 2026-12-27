@@ -778,81 +778,97 @@ function _build_gammaBC_total(grid::AbstractGrid, var_idx::Int)
     end
 end
 
-# Build the total ahat vector for R3X inhomogeneous boundary conditions.
-# For 1D grids: reads ahat directly from the representative Spline1D.
-# For multi-D grids: assembles ahat_total by reading per-mode ahat vectors from
-# the ibasis array, since each secondary-dimension mode has its own i-spline
-# with potentially different ahat values (boundary data varies across modes).
-# Returns nothing if no R3X BCs are present on any spline dimension.
-function _build_ahat_total(grid::AbstractGrid, var_idx::Int)
-    i_active = !(grid.ibasis isa NoBasisArray)
+# The border data of variable `var_idx` as the grid holds it: `ahat` of the i-spline of every
+# secondary mode, one column per mode (j fastest). `nothing` when the i-condition is
+# homogeneous. `_border_changed` is asked on every solve and does not allocate.
+function _solver_border(grid::AbstractGrid, var_idx::Int)
+    grid.ibasis isa NoBasisArray && return nothing
+    obj = _get_basis_object(grid, :i, var_idx)
+    obj isa CubicBSpline.Spline1D && CubicBSpline._has_ahat(obj) || return nothing
+    splines = _mode_splines(grid.ibasis.data, var_idx)
+    border = Matrix{Float64}(undef, length(obj.ahat), length(splines))
+    return _copy_solver_border!(border, splines)
+end
+
+_mode_splines(data::Array, v::Int) = selectdim(data, ndims(data), v)
+
+function _copy_solver_border!(border::Matrix{Float64}, splines)
+    for (m, sp) in enumerate(splines)
+        copyto!(view(border, :, m), sp.ahat)
+    end
+    return border
+end
+
+_border_changed(border::Matrix{Float64}, grid::AbstractGrid, var_idx::Int) =
+    _border_differs(border, grid.ibasis.data, var_idx)
+
+function _border_differs(border::Matrix{Float64}, data::Array, v::Int)
+    n = size(border, 1)
+    first = (v - 1) * size(border, 2)       # the variable is the last index of `data`
+    for m in 1:size(border, 2)
+        ahat = data[first + m].ahat
+        @inbounds for i in 1:n
+            border[i, m] === ahat[i] || return true
+        end
+    end
+    return false
+end
+
+"""
+    _build_ahat_total(grid, var_idx[, border]) -> Union{Vector{Float64}, Nothing}
+
+The inhomogeneous border (R3X, R1T1X on the i-dimension) as a vector of the operator's unknowns,
+or `nothing` without such a condition.
+
+The operator matrices act on A-coefficients in every direction. The i-spline of a secondary
+mode carries that mode's border as its own A-coefficients, but the MODES are B-coefficients of
+the secondary directions (`spectralTransform!` stores them, `gridTransform!` applies their
+SA / CA step after the i-evaluation). So each border row is taken through the secondary
+directions' B -> A step here, with their homogeneous conditions and filter.
+"""
+function _build_ahat_total(grid::AbstractGrid, var_idx::Int,
+                           border::Union{Nothing, Matrix{Float64}} = _solver_border(grid, var_idx))
+    border === nothing && return nothing
     j_active = !(grid.jbasis isa NoBasisArray)
     k_active = !(grid.kbasis isa NoBasisArray)
+    j_active || k_active || return border[:, 1]
 
-    # Check if any spline dimension has R3X
-    has_r3x = false
-    if i_active
-        obj = _get_basis_object(grid, :i, var_idx)
-        if obj isa CubicBSpline.Spline1D && CubicBSpline._has_ahat(obj)
-            has_r3x = true
-        end
-    end
-
-    if !has_r3x
-        return nothing
-    end
-
-    # 1D case: just the single spline's ahat
-    if !j_active && !k_active
-        return copy(_get_basis_object(grid, :i, var_idx).ahat)
-    end
-
-    # Multi-D: assemble from per-mode i-splines
-    # ibasis.data layout: [secondary_modes..., var_idx]
-    idata = grid.ibasis.data
-    b_iDim = _get_basis_object(grid, :i, var_idx).params.bDim
-
-    if j_active && !k_active
-        # 2D: RR or RL — ibasis.data[j_mode, var]
-        n_modes = size(idata, 1)
-        n_j = size(_basis_matrix(_get_basis_object(grid, :j, var_idx), 0), 2)
-        ahat_total = zeros(b_iDim * n_j)
-        for i in 1:b_iDim
-            for j in 1:n_modes
-                ahat_total[(i-1)*n_j + j] = idata[j, var_idx].ahat[i]
-            end
-        end
-        return ahat_total
-    end
-
-    if !j_active && k_active
-        # 2D: RZ — ibasis.data[k_mode, var]
-        n_modes = size(idata, 1)
-        n_k = size(_basis_matrix(_get_basis_object(grid, :k, var_idx), 0), 2)
-        ahat_total = zeros(b_iDim * n_k)
-        for i in 1:b_iDim
-            for k in 1:n_modes
-                ahat_total[(i-1)*n_k + k] = idata[k, var_idx].ahat[i]
-            end
-        end
-        return ahat_total
-    end
-
-    # 3D case: ibasis.data[j_mode, k_mode, var]
-    n_j_modes = size(idata, 1)
-    n_k_modes = size(idata, 2)
-    n_j = size(_basis_matrix(_get_basis_object(grid, :j, var_idx), 0), 2)
-    n_k = size(_basis_matrix(_get_basis_object(grid, :k, var_idx), 0), 2)
-    ahat_total = zeros(b_iDim * n_j * n_k)
-    for i in 1:b_iDim
-        for j in 1:n_j_modes
-            for k in 1:n_k_modes
-                ahat_total[(i-1)*n_j*n_k + (j-1)*n_k + k] = idata[j, k, var_idx].ahat[i]
+    objs = [_get_basis_object(grid, d, var_idx) for (on, d) in ((j_active, :j), (k_active, :k)) if on]
+    dims = [size(_basis_matrix(o, 0), 2) for o in objs]      # columns of the operator matrices
+    nsec = prod(dims)
+    total = zeros(size(border, 1) * nsec)
+    # `border[i, :]` is (j modes) x (k modes) on a 3-D grid
+    nj = length(objs) == 2 ? size(grid.ibasis.data, 1) : size(border, 2)
+    for i in 1:size(border, 1)
+        row = view(border, i, :)
+        all(iszero, row) && continue
+        # unknowns are ordered with the last direction fastest: kron(M_i, M_j, M_k)
+        block = view(total, (i-1)*nsec+1:i*nsec)
+        if length(objs) == 1
+            block .= _secondary_a_coeffs(objs[1], collect(row), dims[1])
+        else
+            modes = reshape(collect(row), nj, :)
+            half = reduce(hcat, [_secondary_a_coeffs(objs[1], modes[:, k], dims[1]) for k in 1:size(modes, 2)])
+            for j in 1:dims[1]
+                block[(j-1)*dims[2]+1:j*dims[2]] .= _secondary_a_coeffs(objs[2], half[j, :], dims[2])
             end
         end
     end
-    return ahat_total
+    return total
 end
+
+# B -> A of one secondary direction, without that direction's own inhomogeneous data (the
+# solver carries none) and without touching the grid's work arrays.
+_secondary_a_coeffs(sp::CubicBSpline.Spline1D, b::Vector{Float64}, ::Int) =
+    sp.gammaBC' * (sp.pqFactor \ (sp.gammaBC * b))
+# A non-zero wall value is imposed by the solver's wall rows only; the CA projection knows the
+# homogeneous condition and would take the value out of the border.
+_secondary_a_coeffs(col::Chebyshev.Chebyshev1D, b::Vector{Float64}, n::Int) =
+    all(iszero, _chebyshev_bc_info(col)[2]) ? Chebyshev.CAtransform(col, b) :
+                                              [b; zeros(n - length(b))]
+# Fourier modes are both.
+_secondary_a_coeffs(::Any, b::Vector{Float64}, n::Int) =
+    [b; zeros(max(0, n - length(b)))][1:n]
 
 # Apply all boundary conditions for solve().
 # Returns (L_bc, f_bc, gammaBC_total_transpose) where gammaBC_total_transpose

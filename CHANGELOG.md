@@ -77,6 +77,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   Other results are bitwise unchanged. New test file `same_geometry_interpolation.jl` (group
   `interpolation`).
+- **`SpringsteelProblem` with an inhomogeneous border (R3X) on Cartesian grids:**
+  - the workspace kept the border of the moment it was built: `solve!` / `solve` after a new
+    `set_boundary_values!` or interface payload used the old one. The border is now compared at every
+    solve and its corrections are recomputed when it changed; an unchanged one costs a comparison,
+    without allocating;
+  - on RR, RiRk and RRR the border was put into the system in the wrong space (the
+    B-coefficients that the modes carry, where the operator matrices take A-coefficients): errors of
+    the size of the field from the first solve. In 1.5.0 this affected borders coupled from a parent
+    patch; `set_boundary_values!` on RR and RiRk had the opposite error (see below), and the two
+    cancelled. RZ with a non-R0 vertical condition now applies that condition to the border as
+    `gridTransform!` does.
+
+  R grids, RZ grids with R0 verticals and every problem without such a border are bitwise unchanged
+  while the border stays the same. New test file `solver_border.jl` (group `solver_problem`).
 - **Output only: `regularGridTransform` of a coupled (R3X-pinned) patch on RL, RLZ, RLR, SL,
   SLZ, SLR ignored each wavenumber's border coefficients.** These grids solve every
   wavenumber (and every vertical level) of a variable on the same few radial splines, so a

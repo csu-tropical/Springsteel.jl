@@ -284,6 +284,7 @@ mutable struct LocalLinearWorkspace
     M_eval_raw::Matrix{Float64}           # full-spectral → physical
     M_eval::Matrix{Float64}               # reduced-spectral → physical (post-gamma)
 
+    border::Union{Nothing, Matrix{Float64}}            # the grid's border data behind the next three
     ahat_total::Union{Nothing, Vector{Float64}}
     ahat_correction::Union{Nothing, Vector{Float64}}   # L_base * ahat_total
     phys_ahat::Union{Nothing, Vector{Float64}}         # M_eval_raw * ahat_total
@@ -314,8 +315,11 @@ Stateful linear-problem constructor. `eq` is `L*u => rhs` where:
   a `Vector{Float64}` (literal), or a `Number` (constant)
 
 BCs are pulled from the grid's per-variable BC spec. Builds and caches the
-lowered operator, gammaBC fold, eval matrix, BC rows, ahat correction, and
-LU factorisation so that repeated `solve!` calls only pay for the backsolve.
+lowered operator, gammaBC fold, eval matrix, BC rows, and LU factorisation so
+that repeated `solve!` calls only pay for the backsolve. The border DATA of an
+R3X condition (`set_boundary_values!`, `update_interface!`,
+`apply_interface_payload!`) is read at every solve: it may change between
+solves, like the RHS, without building a new problem.
 
 Use `solve!(prob)` to run the solver and write into `grid.physical[:, u_idx, 1]`.
 """
@@ -419,7 +423,8 @@ function _build_local_linear_workspace(grid::AbstractGrid,
     n_phys = size(L_base, 1)
 
     # R3X ahat background
-    ahat_total = _build_ahat_total(grid, var_idx)
+    border = _solver_border(grid, var_idx)
+    ahat_total = _build_ahat_total(grid, var_idx, border)
     ahat_correction = ahat_total === nothing ? nothing : L_base * ahat_total
 
     # gammaBC fold (spline side)
@@ -443,8 +448,8 @@ function _build_local_linear_workspace(grid::AbstractGrid,
     # and after `_apply_all_bcs`. Operator-side detection catches homogeneous
     # Dirichlet / Neumann BCs that an f-diff baseline misses (the f-value at
     # a homogeneous BC row equals the baseline, so f-diff returns zero rows).
-    # BC values themselves come from f_bc0[r], which _apply_all_bcs writes as
-    # `bc_val - ahat_correction[r]` when ahat is present.
+    # BC values themselves come from f_bc0[r], which _apply_all_bcs overwrites with
+    # the condition's value: they do not depend on the border data.
     bc_rows  = Int[]
     bc_values = Float64[]
     @inbounds for r in 1:n_phys
@@ -464,7 +469,7 @@ function _build_local_linear_workspace(grid::AbstractGrid,
 
     return LocalLinearWorkspace(field, rhs_source, n_phys,
                                  L_base, gammaBC_T, M_eval_raw, M_eval,
-                                 ahat_total, ahat_correction, phys_ahat,
+                                 border, ahat_total, ahat_correction, phys_ahat,
                                  bc_rows, bc_values,
                                  L_bc, F,
                                  f_work, a_raw, phys_out)
@@ -478,9 +483,13 @@ end
     solve!(prob::SpringsteelProblem) -> SpringsteelProblem
 
 Stateful solve that reuses `prob.workspace`. Refreshes each RHS (from the
-grid if given as a `Symbol`), applies cached ahat/BC corrections, backsolves
+grid if given as a `Symbol`), applies the ahat/BC corrections, backsolves
 against the cached factorisation, and writes each variable's physical-space
 solution into `prob.grid.physical[:, var_idx, 1]`. Returns `prob`.
+
+The solution satisfies the border data that the grid holds NOW. The corrections
+derived from it are kept, and recomputed (two matrix-vector products) only when
+it has changed since the last solve.
 """
 function solve!(prob::SpringsteelProblem)
     ws = prob.workspace
@@ -495,6 +504,20 @@ function solve!(prob::SpringsteelProblem)
         error("Unknown workspace type: $(typeof(ws))")
     end
     return prob
+end
+
+# Border data written since the last solve (a payload applied to a coupled child, a new
+# `set_boundary_values!`): derive the corrections from it again.
+function _refresh_border!(ws::LocalLinearWorkspace, grid::AbstractGrid)
+    border = ws.border
+    border === nothing && return nothing
+    v = ws.field.var_idx
+    _border_changed(border, grid, v) || return nothing
+    _copy_solver_border!(border, _mode_splines(grid.ibasis.data, v))
+    ws.ahat_total = _build_ahat_total(grid, v, border)
+    mul!(ws.ahat_correction, ws.L_base, ws.ahat_total)
+    mul!(ws.phys_ahat, ws.M_eval_raw, ws.ahat_total)
+    return nothing
 end
 
 # The hot path: stateful solve using cached workspace.
@@ -515,6 +538,7 @@ function _compute_local_linear!(prob::SpringsteelProblem, ws::LocalLinearWorkspa
     _fetch_rhs!(ws.f_work, ws.rhs_source, grid, n_phys)
 
     # 2) R3X ahat correction
+    _refresh_border!(ws, grid)
     if ws.ahat_correction !== nothing
         @inbounds @simd for r in 1:length(ws.f_work)
             ws.f_work[r] -= ws.ahat_correction[r]
@@ -622,9 +646,9 @@ function _build_block_linear_workspace(grid::AbstractGrid,
 
     # Reject R3X for now — multi-var path doesn't plumb ahat yet.
     for f in fields
-        _build_ahat_total(grid, f.var_idx) === nothing || throw(ArgumentError(
+        _solver_border(grid, f.var_idx) === nothing || throw(ArgumentError(
             "Block-system S3 does not yet support R3X inhomogeneous BCs " *
-            "(variable `$(f.var_name)` has non-zero ahat). Use the " *
+            "(variable `$(f.var_name)` has an inhomogeneous border). Use the " *
             "single-variable path or wait for S4."))
     end
 
