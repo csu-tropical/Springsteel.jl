@@ -165,12 +165,11 @@ end
         g = _cst_child(geom, :embedded)
         t = createGrid(g.params)
         shared = _cst_shared(g)
-        two(s, g) = @allocated splineTransform!(s, g)
-        three(s, g, t) = @allocated splineTransform!(s, g, t)
-        two(shared, g); three(shared, g, t)
+        # the least of several calls: another task's allocations are counted too
+        two(s, g) = minimum(@allocated(splineTransform!(s, g)) for _ in 1:5)
+        three(s, g, t) = minimum(@allocated(splineTransform!(s, g, t)) for _ in 1:5)
         a2, a3 = two(shared, g), three(shared, g, t)
         _CST_SS._clear_wavenumber_ahat!(g)
-        two(shared, g); three(shared, g, t)
         @test two(shared, g) == a2
         @test three(shared, g, t) == a3
     end
