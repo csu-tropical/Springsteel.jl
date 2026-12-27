@@ -235,24 +235,20 @@ Default coordinate mappings are provided for the common 3D cases:
 
 For 2D Cartesian ↔ spherical, 2D cylindrical ↔ spherical, and `RR` ↔
 `SL` there is no natural default — you must pass an explicit
-`coordinate_map` function that takes a matrix of target points
-`pts[:, dims]` and returns the corresponding source-frame points.
+`coordinate_map` function that takes the coordinates of one target point
+and returns that point's coordinates in the source frame.
 
 ```julia
 # RR → RL: Cartesian analysis to cylindrical hurricane grid centred
-#          at (x0, y0).
-rl_grid = interpolate_to_grid(rr_grid, rl_target;
-    coordinate_map = pts -> begin
-        r = pts[:, 1]; λ = pts[:, 2]
-        hcat(x0 .+ r .* cos.(λ), y0 .+ r .* sin.(λ))
-    end,
-)
+#          at (x0, y0). Fills rl_target.physical.
+interpolate_to_grid!(rr_grid, rl_target;
+    coordinate_map = (r, λ) -> (x0 + r * cos(λ), y0 + r * sin(λ)))
 ```
 
 If your source and target grid happen to have matching
 `{G, I, J, K}` parameters but you want to go through a coordinate
-mapping anyway (e.g., to shift the origin), pass the mapping explicitly
-and the framework will route through the unstructured path rather than
+mapping anyway (e.g., to shift the origin), pass the mapping explicitly,
+to `interpolate_to_grid` or `interpolate_to_grid!`, and the framework will route through the unstructured path rather than
 the fast tensor-product path.
 
 ## Unstructured point evaluation

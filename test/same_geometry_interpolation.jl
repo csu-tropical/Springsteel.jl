@@ -156,4 +156,36 @@ _sgi_maxdiff(a, b) = maximum(abs.(a .- b))
         @test isequal(vec(interpolate_to_grid(src, dst; out_of_bounds = 7.0)), ifelse.(inside, r, 7.0))
         @test_throws DomainError interpolate_to_grid(src, dst; out_of_bounds = :error)
     end
+
+    # The in-place method had no `coordinate_map` keyword within one geometry (MethodError), though
+    # the guide offers it. The map takes the target's coordinates and returns the source's.
+    @testset "in place with a coordinate_map, $geom" for (geom, map) in (
+            ("R",    x -> x + 0.25),                 ("RR",  (x, y) -> (x + 0.25, 4.0 - y)),
+            ("RZ",   (x, z) -> (x + 0.25, 4.0 - z)), ("RiRk", (x, z) -> (x + 0.25, 4.0 - z)),
+            ("RRR",  (x, y, z) -> (x + 0.25, z, y)), ("RL",  (r, l) -> (r, mod2pi(l + 0.5))))
+        r0 = Dict("default" => _SGI_CB.R0)
+        v0 = geom == "RZ" ? Dict("default" => _SGI_SS.Chebyshev.R0) : r0
+        make(a, b) = createGrid(SpringsteelGridParameters(; geometry = geom, iMin = a, iMax = b,
+            num_cells = 6, vars = Dict("u" => 1, "w" => 2), BCL = r0, BCR = r0,
+            (geom in ("RR", "RRR") ? (jMin = 1.0, jMax = 3.0, num_cells_j = 4, BCU = r0, BCD = r0) : (;))...,
+            (geom in ("RiRk", "RZ", "RRR") ? (kMin = 1.0, kMax = 3.0, kDim = 9, BCB = v0, BCT = v0) : (;))...))
+        src, dst = make(1.0, 3.0), make(1.0, 2.5)
+        rows(g) = (p = getGridpoints(g); [p isa AbstractVector ? (p[i],) : Tuple(p[i, :]) for i in 1:size(g.physical, 1)])
+        f(x...) = geom == "RL" ? 2 + x[1] * cos(x[2]) : 1 + sum(d * x[d] for d in eachindex(x))
+        for v in 1:2
+            src.physical[:, v, 1] .= [v * f(x...) for x in rows(src)]
+        end
+        spectralTransform!(src)
+        out = interpolate_to_grid(src, dst; coordinate_map = map)
+        @test maximum(abs, out[:, 1] .- [f(map(x...)...) for x in rows(dst)]) < 1e-3
+        dst.physical .= -5.0
+        @test interpolate_to_grid!(src, dst; vars = ["u"], coordinate_map = map) === dst
+        @test dst.physical[:, 1, 1] == out[:, 1]
+        @test all(isnan, dst.physical[:, 1, 2:end])
+        @test all(==(-5.0), dst.physical[:, 2, :])
+        # without a map, and with `nothing`: the direct path
+        plain = interpolate_to_grid(src, dst)
+        interpolate_to_grid!(src, dst; coordinate_map = nothing)
+        @test isequal(dst.physical[:, :, 1], plain)
+    end
 end

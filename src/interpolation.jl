@@ -923,7 +923,7 @@ end
 
 """
     interpolate_to_grid(source::SpringsteelGrid, target::SpringsteelGrid;
-        vars=nothing, out_of_bounds=:nan) -> Matrix{Float64}
+        vars=nothing, out_of_bounds=:nan, coordinate_map=nothing) -> Matrix{Float64}
 
 Evaluate the source grid's spectral representation at the target grid's
 physical points. Both grids must have the same geometry and basis types.
@@ -937,6 +937,9 @@ The source grid must have valid spectral coefficients — call
 - `vars`: Variable names to interpolate (default: all common variables)
 - `out_of_bounds`: How to handle target points outside the source domain.
   `:nan` (default), `:error`, or a numeric fill value.
+- `coordinate_map`: optional function `(target_coords...) -> (source_coords...)`, called
+  with the coordinates of one target point (a moved origin, a rotation). The source is then
+  evaluated at the mapped points.
 
 # Returns
 `Matrix{Float64}` of size `(target_phys_dim, n_target_vars)` with interpolated
@@ -1047,7 +1050,7 @@ end
 
 """
     interpolate_to_grid!(source::SpringsteelGrid, target::SpringsteelGrid;
-        vars=nothing, out_of_bounds=:nan) -> SpringsteelGrid
+        vars=nothing, out_of_bounds=:nan, coordinate_map=nothing) -> SpringsteelGrid
 
 Like [`interpolate_to_grid`](@ref), but writes the interpolated values directly
 into `target.physical[:, :, 1]`. Derivative slots for interpolated variables are
@@ -1058,9 +1061,11 @@ Returns the modified `target` grid.
 """
 function interpolate_to_grid!(source::SpringsteelGrid{G,I,J,K},
                               target::SpringsteelGrid{G,I,J,K};
-                              vars=nothing, out_of_bounds=:nan) where {G,I,J,K}
+                              vars=nothing, out_of_bounds=:nan,
+                              coordinate_map=nothing) where {G,I,J,K}
 
-    result = interpolate_to_grid(source, target; vars=vars, out_of_bounds=out_of_bounds)
+    result = interpolate_to_grid(source, target; vars=vars, out_of_bounds=out_of_bounds,
+                                 coordinate_map=coordinate_map)
 
     # Copy interpolated values into target physical array
     matched = _match_vars(source.params.vars, target.params.vars, vars)
@@ -1737,6 +1742,9 @@ end
 # ── Point mapping helper ──────────────────────────────────────────────────
 
 """Apply inverse coordinate mapping to each row of target_pts."""
+# The points of a 1-D grid are a vector
+_map_points(inv_map, target_pts::AbstractVector{Float64}) = _map_points(inv_map, reshape(target_pts, :, 1))
+
 function _map_points(inv_map, target_pts::AbstractMatrix{Float64})
     npts = size(target_pts, 1)
     ndims = size(target_pts, 2)
@@ -2477,7 +2485,7 @@ function interpolate_to_grid(source::SpringsteelGrid{G1,I1,J1,K1},
         return interpolate_to_grid(
             source::SpringsteelGrid{G1,I1,J1,K1},
             target::SpringsteelGrid{G1,I1,J1,K1};
-            vars=vars, out_of_bounds=out_of_bounds)
+            vars=vars, out_of_bounds=out_of_bounds, coordinate_map=coordinate_map)
     end
 
     sgp = source.params
@@ -2532,7 +2540,7 @@ function interpolate_to_grid!(source::SpringsteelGrid{G1,I1,J1,K1},
         return interpolate_to_grid!(
             source::SpringsteelGrid{G1,I1,J1,K1},
             target::SpringsteelGrid{G1,I1,J1,K1};
-            vars=vars, out_of_bounds=out_of_bounds)
+            vars=vars, out_of_bounds=out_of_bounds, coordinate_map=coordinate_map)
     end
 
     result = interpolate_to_grid(source, target;
