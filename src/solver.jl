@@ -836,11 +836,122 @@ function _border_differs(border::Matrix{Float64}, data::Array, v::Int)
     return false
 end
 
-"""
-    _build_ahat_total(grid, var_idx[, border]) -> Union{Vector{Float64}, Nothing}
+# ── Inhomogeneous data of the secondary spline directions ───────────────────────────────────
+#
+# R3X or R1T1X on j or k (RR, RiRk, RRR). The j-splines of RR and RRR and the k-splines of RRR
+# carry their own `ahat`: one spline per i-gridpoint and k-mode, or per i- and j-gridpoint. The one
+# k-spline of a RiRk variable serves every column; its R1T1X slopes are in `wall_du`.
 
-The inhomogeneous border (R3X, R1T1X on the i-dimension) as a vector of the operator's unknowns,
-or `nothing` without such a condition.
+# A copy of these coefficients, one column per spline (RiRk: per i-gridpoint), in memory order.
+struct _SolverWalls
+    j::Union{Nothing, Matrix{Float64}}
+    k::Union{Nothing, Matrix{Float64}}
+end
+
+_walls_zero(w::_SolverWalls) = (w.j === nothing || all(iszero, w.j)) && (w.k === nothing || all(iszero, w.k))
+
+_wall_spline(data::Vector, v::Int) = data[v]
+_wall_spline(data::Array, v::Int) = first(_mode_splines(data, v))
+
+_wall_copy(::Any, ::AbstractGrid, ::Int) = nothing
+function _wall_copy(ba::SplineBasisArray, grid::AbstractGrid, v::Int)
+    sp = _wall_spline(ba.data, v)
+    CubicBSpline._has_ahat(sp) || return nothing
+    ncol = ndims(ba.data) == 1 ? grid.params.iDim : length(_mode_splines(ba.data, v))
+    return _copy_walls!(Matrix{Float64}(undef, length(sp.ahat), ncol), ba, grid, v)
+end
+
+# `nothing` when neither direction has such a condition
+function _solver_walls(grid::AbstractGrid, v::Int)
+    j, k = _wall_copy(grid.jbasis, grid, v), _wall_copy(grid.kbasis, grid, v)
+    return j === nothing && k === nothing ? nothing : _SolverWalls(j, k)
+end
+
+# Coefficient `i` of column `r` on the shared k-spline of a RiRk grid, as `gridTransform` installs
+# it (`set_ahat_neumann!`); `sL`, `sR` are the border functions' slopes, zero on a side that is not
+# R1T1X.
+@inline function _column_ahat(sp::CubicBSpline.Spline1D, wall_du::Array{Float64,4}, sL, sR, i, r, v)
+    i == 1 && sL != 0 && return wall_du[r, v, 1, 1] / sL
+    i == length(sp.ahat) && sR != 0 && return wall_du[r, v, 2, 1] / sR
+    return sp.ahat[i]
+end
+
+function _wall_slopes(grid::AbstractGrid, sp::CubicBSpline.Spline1D, v::Int)
+    xL, xR = _rirk_wall_flags(grid, v)
+    p = sp.params
+    return xL ? CubicBSpline.basis(p, -1, p.xmin, 1) : 0.0,
+           xR ? CubicBSpline.basis(p, p.num_cells + 1, p.xmax, 1) : 0.0
+end
+
+function _copy_walls!(M::Matrix{Float64}, ba::SplineBasisArray, grid::AbstractGrid, v::Int)
+    ndims(ba.data) == 1 || return _copy_solver_border!(M, _mode_splines(ba.data, v))
+    sp = ba.data[v]
+    sL, sR = _wall_slopes(grid, sp, v)
+    for r in axes(M, 2), i in axes(M, 1)
+        M[i, r] = _column_ahat(sp, ba.wall_du, sL, sR, i, r, v)
+    end
+    return M
+end
+
+# Asked on every solve, like `_border_changed`; does not allocate.
+_wall_differs(::Nothing, ::Any, ::AbstractGrid, ::Int) = false
+function _wall_differs(M::Matrix{Float64}, ba::SplineBasisArray, grid::AbstractGrid, v::Int)
+    ndims(ba.data) == 1 || return _border_differs(M, ba.data, v)
+    sp = ba.data[v]
+    sL, sR = _wall_slopes(grid, sp, v)
+    for r in axes(M, 2), i in axes(M, 1)
+        M[i, r] === _column_ahat(sp, ba.wall_du, sL, sR, i, r, v) || return true
+    end
+    return false
+end
+
+# The affine part of the whole transform as operator unknowns: `border` in x (or `nothing`) and
+# the data of the j and k splines. Direction by direction, as `gridTransform` does it: in j, then
+# in k, each line's B -> A solve with that line's data. The lines of the transform sit at the i
+# (and j) GRIDPOINTS, the unknowns are i (and j) COEFFICIENTS: the data is taken from one to the
+# other by the least-squares spline through the gridpoints (no filter, no boundary condition).
+function _background_with_walls(grid::AbstractGrid, v::Int, border::Union{Nothing, Matrix{Float64}},
+                                walls::_SolverWalls)
+    j_active, k_active = !(grid.jbasis isa NoBasisArray), !(grid.kbasis isa NoBasisArray)
+    Vi = _basis_matrix(_get_basis_object(grid, :i, v), 0)
+    npi, ni = size(Vi)
+    jsp = j_active ? _get_basis_object(grid, :j, v) : nothing
+    ksp = k_active ? _get_basis_object(grid, :k, v) : nothing
+    Vj = j_active ? _basis_matrix(jsp, 0) : ones(1, 1)
+    npj, nj = size(Vj)
+    nk = k_active ? length(ksp.ahat) : 1
+    fit(V, A) = reshape(V \ reshape(A, size(A, 1), :), size(V, 2), size(A, 2), size(A, 3))
+
+    X = border === nothing ? zeros(ni, nj, nk) : reshape(copy(border), ni, nj, nk)
+    if j_active
+        H = walls.j === nothing ? zeros(ni, nj, nk) :
+            fit(Vi, permutedims(reshape(walls.j, nj, npi, nk), (2, 1, 3)))
+        for k in 1:nk, i in 1:ni
+            X[i, :, k] = _affine_a_coeffs(jsp, X[i, :, k], H[i, :, k])
+        end
+    end
+    if k_active
+        H = zeros(ni, nj, nk)
+        if walls.k !== nothing
+            H = fit(Vi, permutedims(reshape(walls.k, nk, npi, npj), (2, 3, 1)))
+            j_active && (H = permutedims(fit(Vj, permutedims(H, (2, 1, 3))), (2, 1, 3)))
+        end
+        for j in 1:nj, i in 1:ni
+            X[i, j, :] = _affine_a_coeffs(ksp, X[i, j, :], H[i, j, :])
+        end
+    end
+    return vec(permutedims(X, (3, 2, 1)))       # kron(M_i, M_j, M_k): the last direction fastest
+end
+
+# `SAtransform` with the inhomogeneous coefficients given, not read from the spline
+_affine_a_coeffs(sp::CubicBSpline.Spline1D, b::Vector{Float64}, ahat::Vector{Float64}) =
+    sp.gammaBC' * (sp.pqFactor \ (sp.gammaBC * (b .- sp.pq * ahat))) .+ ahat
+
+"""
+    _build_ahat_total(grid, var_idx[, border, walls]) -> Union{Vector{Float64}, Nothing}
+
+The inhomogeneous data of the splines (R3X, R1T1X) as a vector of the operator's unknowns, or
+`nothing` without such a condition: `border` on the i-dimension, `walls` on j and k.
 
 The operator matrices act on A-coefficients in every direction. The i-spline of a secondary
 mode carries that mode's border as its own A-coefficients, but the MODES are B-coefficients of
@@ -849,8 +960,14 @@ SA / CA step after the i-evaluation). So each border row is taken through the se
 directions' B -> A step here, with their homogeneous conditions and filter.
 """
 function _build_ahat_total(grid::AbstractGrid, var_idx::Int,
-                           border::Union{Nothing, Matrix{Float64}} = _solver_border(grid, var_idx))
-    border === nothing && return nothing
+                           border::Union{Nothing, Matrix{Float64}} = _solver_border(grid, var_idx),
+                           walls::Union{Nothing, _SolverWalls} = _solver_walls(grid, var_idx))
+    border === nothing && walls === nothing && return nothing
+    walls === nothing || _walls_zero(walls) || return _background_with_walls(grid, var_idx, border, walls)
+    border === nothing &&
+        return zeros(prod(size(_basis_matrix(_get_basis_object(grid, d, var_idx), 0), 2)
+                          for (d, ba) in ((:i, grid.ibasis), (:j, grid.jbasis), (:k, grid.kbasis))
+                          if !(ba isa NoBasisArray)))
     j_active = !(grid.jbasis isa NoBasisArray)
     k_active = !(grid.kbasis isa NoBasisArray)
     j_active || k_active || return border[:, 1]
@@ -879,8 +996,8 @@ function _build_ahat_total(grid::AbstractGrid, var_idx::Int,
     return total
 end
 
-# B -> A of one secondary direction, without that direction's own inhomogeneous data (the
-# solver carries none) and without touching the grid's work arrays.
+# B -> A of one secondary direction without inhomogeneous data of its own (with it:
+# `_background_with_walls`), and without touching the grid's work arrays.
 _secondary_a_coeffs(sp::CubicBSpline.Spline1D, b::Vector{Float64}, ::Int) =
     sp.gammaBC' * (sp.pqFactor \ (sp.gammaBC * b))
 # The CA projection knows the homogeneous wall conditions only. With a prescribed value it acts on

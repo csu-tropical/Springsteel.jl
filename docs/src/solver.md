@@ -392,8 +392,9 @@ assembles the full block operator and factorises it once. Each call to
 `solve!` refreshes the per-equation RHS slices, overwrites BC rows, and
 writes back per-variable into the grid.
 
-Block systems do not currently support R3X inhomogeneous BCs; use the
-single-variable path for problems that need the `ahat` correction.
+Block systems do not currently support inhomogeneous spline data (R3X, R1T1X);
+use the single-variable path. A problem with an R3X border on the i-direction is
+refused when it is built, non-zero data on the j- or k-direction when it is solved.
 
 ## Boundary conditions
 
@@ -413,6 +414,10 @@ patch, see [Multi-Patch Grids](multipatch.md)) are data, like the right-hand
 side: `solve!` and `solve` use what the grid holds at that moment, so a child
 patch's problem can be built once and solved after every new border. The
 corrections derived from the border are recomputed only when it has changed.
+The same holds for R3X and R1T1X data on the j- and k-splines of `RR`, `RiRk` and
+`RRR` grids (the `ahat` of these splines, or [`set_wall_derivatives!`](@ref) on
+`RiRk`). An R3X border can be combined with a non-zero Chebyshev wall value or
+slope on `RZ`.
 
 For the full BC specification syntax see
 [Boundary Conditions](boundary_conditions.md).

@@ -284,7 +284,8 @@ mutable struct LocalLinearWorkspace
     M_eval_raw::Matrix{Float64}           # full-spectral → physical
     M_eval::Matrix{Float64}               # reduced-spectral → physical (post-gamma)
 
-    border::Union{Nothing, Matrix{Float64}}            # the grid's border data behind the next three
+    border::Union{Nothing, Matrix{Float64}}            # the grid's border data in x and, next,
+    walls::Union{Nothing, _SolverWalls}                # of the j and k splines, behind the next three
     ahat_total::Union{Nothing, Vector{Float64}}
     ahat_correction::Union{Nothing, Vector{Float64}}   # L_base * ahat_total
     phys_ahat::Union{Nothing, Vector{Float64}}         # M_eval_raw * ahat_total
@@ -318,9 +319,10 @@ Stateful linear-problem constructor. `eq` is `L*u => rhs` where:
 
 BCs are pulled from the grid's per-variable BC spec. Builds and caches the
 lowered operator, gammaBC fold, eval matrix, BC rows, and LU factorisation so
-that repeated `solve!` calls only pay for the backsolve. The border DATA of an
-R3X condition (`set_boundary_values!`, `update_interface!`,
-`apply_interface_payload!`) is read at every solve: it may change between
+that repeated `solve!` calls only pay for the backsolve. The DATA of an
+inhomogeneous spline condition, in any direction (R3X: `set_boundary_values!`,
+`update_interface!`, `apply_interface_payload!`; R1T1X: `set_wall_derivatives!`;
+or `ahat` set on the splines), is read at every solve: it may change between
 solves, like the RHS, without building a new problem.
 
 Use `solve!(prob)` to run the solver and write into `grid.physical[:, u_idx, 1]`.
@@ -428,7 +430,8 @@ function _build_local_linear_workspace(grid::AbstractGrid,
 
     # R3X ahat background
     border = _solver_border(grid, var_idx)
-    ahat_total = _build_ahat_total(grid, var_idx, border)
+    walls = _solver_walls(grid, var_idx)
+    ahat_total = _build_ahat_total(grid, var_idx, border, walls)
     ahat_correction = ahat_total === nothing ? nothing : L_base * ahat_total
 
     # gammaBC fold (spline side)
@@ -478,7 +481,7 @@ function _build_local_linear_workspace(grid::AbstractGrid,
 
     return LocalLinearWorkspace(field, rhs_source, n_phys,
                                  L_base, gammaBC_T, M_eval_raw, M_eval,
-                                 border, ahat_total, ahat_correction, phys_ahat,
+                                 border, walls, ahat_total, ahat_correction, phys_ahat,
                                  bc_rows, bc_values, bc_border_rows, bc_rhs,
                                  L_bc, F,
                                  f_work, a_raw, phys_out)
@@ -518,12 +521,16 @@ end
 # Border data written since the last solve (a payload applied to a coupled child, a new
 # `set_boundary_values!`): derive the corrections from it again.
 function _refresh_border!(ws::LocalLinearWorkspace, grid::AbstractGrid)
-    border = ws.border
-    border === nothing && return nothing
+    border, walls = ws.border, ws.walls
+    border === nothing && walls === nothing && return nothing
     v = ws.field.var_idx
-    _border_changed(border, grid, v) || return nothing
-    _copy_solver_border!(border, _mode_splines(grid.ibasis.data, v))
-    ws.ahat_total = _build_ahat_total(grid, v, border)
+    new_border = border !== nothing && _border_changed(border, grid, v)
+    new_walls = walls !== nothing &&
+        (_wall_differs(walls.j, grid.jbasis, grid, v) || _wall_differs(walls.k, grid.kbasis, grid, v))
+    new_border || new_walls || return nothing
+    new_border && _copy_solver_border!(border, _mode_splines(grid.ibasis.data, v))
+    new_walls && (ws.walls = _solver_walls(grid, v))
+    ws.ahat_total = _build_ahat_total(grid, v, border, ws.walls)
     mul!(ws.ahat_correction, ws.L_base, ws.ahat_total)
     mul!(ws.phys_ahat, ws.M_eval_raw, ws.ahat_total)
     _border_bc_values!(ws.bc_rhs, ws.bc_values, ws.bc_border_rows, ws.ahat_total)
@@ -814,6 +821,15 @@ function _compute_block_linear!(prob::SpringsteelProblem, ws::BlockLinearWorkspa
     grid   = prob.grid
     n_phys = ws.n_phys
     n_eq   = ws.n_eq
+
+    # Data of the j / k splines is refused like a border in x, but only once there is any: the
+    # condition with zero data is the homogeneous one.
+    for f in ws.fields
+        walls = _solver_walls(grid, f.var_idx)
+        walls === nothing || _walls_zero(walls) || throw(ArgumentError(
+            "Block systems do not support inhomogeneous R3X / R1T1X data on the j or k direction " *
+            "(variable `$(f.var_name)`). Use the single-variable path."))
+    end
 
     # 1) Fill f_work with each equation's RHS
     for i in 1:n_eq

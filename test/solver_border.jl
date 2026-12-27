@@ -148,6 +148,105 @@ _sb_problem(g, backend = :auto) =
         end
     end
 
+    # Inhomogeneous data on the j and k splines. The solver looked at the i-splines only, and solved
+    # with the homogeneous condition: u = 0 and zero slopes at an R3X side, zero slope at an R1T1X one.
+    # u = X(x) Y(y) with Y a quadratic: the transforms' third-derivative filter, which the border
+    # data passes through, leaves it as it is (a cubic only where both ends are R3X).
+    @testset "data on the secondary splines: $geom, $name, x $xname, $backend" for (geom, name, lo, hi) in (
+                ("RR",   "R3X both",        _SB_CB.R3X,   _SB_CB.R3X),
+                ("RR",   "R3X, free",       _SB_CB.R3X,   _SB_CB.R0),
+                ("RR",   "R1T1X, R3X",      _SB_CB.R1T1X, _SB_CB.R3X),
+                ("RiRk", "R1T1X both",      _SB_CB.R1T1X, _SB_CB.R1T1X),
+                ("RiRk", "R1T1X, free",     _SB_CB.R1T1X, _SB_CB.R0),
+                ("RRR",  "R3X j, R1T1X k",  _SB_CB.R3X,   _SB_CB.R1T1X)),
+            (xname, xbc) in (("free", _SB_CB.R0), ("R3X", _SB_CB.R3X)), backend in (:dense, :sparse)
+        geom == "RRR" && (xname, backend) != ("free", :sparse) && continue
+        Y = (y -> 1 + 0.5y - 0.7y^2, y -> 0.5 - 1.4y, y -> -1.4)
+        u_(b) = Dict("u" => b, "f" => _SB_CB.R0)
+        sec = geom == "RR" ? (jMin = 0.0, jMax = 2.0, num_cells_j = 7, BCD = u_(lo), BCU = u_(hi)) :
+              geom == "RiRk" ? (kMin = 0.0, kMax = 2.0, num_cells_k = 7, BCB = u_(lo), BCT = u_(hi)) :
+              (jMin = 0.0, jMax = 2.0, num_cells_j = 4, BCD = u_(lo), BCU = u_(lo),
+               kMin = 0.0, kMax = 2.0, num_cells_k = 4, BCB = u_(hi), BCT = u_(hi))
+        g = createGrid(SpringsteelGridParameters(; geometry = geom, iMin = 1.0, iMax = 3.0,
+            num_cells = geom == "RRR" ? 5 : 8, vars = Dict("f" => 1, "u" => 2), BCL = u_(xbc), BCR = u_(xbc), sec...))
+        x = g.ibasis.data[end].mishPoints
+        function data!(sp, bcs, c)            # c × Y at the ends of one spline
+            for (side, bc, y) in ((:left, bcs[1], 0.0), (:right, bcs[2], 2.0))
+                haskey(bc, "R3X") && _SB_CB.set_ahat_r3x!(sp, (c * d(y) for d in Y)..., side)
+                haskey(bc, "X1") && _SB_CB.set_ahat_neumann!(sp, c * Y[2](y), side)
+            end
+        end
+        function set!(a)
+            X = a .* _SB_X[1].(x)
+            if geom == "RR"
+                foreach(r -> data!(g.jbasis.data[r, 2], (lo, hi), X[r]), eachindex(x))
+            elseif geom == "RiRk"
+                haskey(lo, "X1") && set_wall_derivatives!(g, :bottom, "u", X .* Y[2](0.0))
+                haskey(hi, "X1") && set_wall_derivatives!(g, :top, "u", X .* Y[2](2.0))
+            else
+                k = g.kbasis.data[1, 1, 2]
+                y = g.jbasis.data[1, 1, 2].mishPoints
+                bk = SBtransform(k, Y[1].(k.mishPoints))     # the j-splines work on k-modes
+                foreach(I -> data!(g.jbasis.data[I, 2], (lo, lo), X[I[1]] * bk[I[2]]), CartesianIndices((length(x), length(bk))))
+                foreach(I -> data!(g.kbasis.data[I, 2], (hi, hi), X[I[1]] * Y[1](y[I[2]])), CartesianIndices((length(x), length(y))))
+            end
+            if xname == "R3X"
+                pts = (geom == "RR" ? g.jbasis.data[1, 2] : g.kbasis.data[2]).mishPoints
+                for (side, x0) in ((:left, 1.0), (:right, 3.0))
+                    set_boundary_values!(g, side, "u", (a * d(x0) .* Y[1].(pts) for d in _SB_X)...)
+                end
+            end
+            P = getGridpoints(g)
+            sol = [a * _SB_X[1](p[1]) * prod(Y[1], p[2:end]) for p in eachrow(P)]
+            g.physical[:, 1, 1] .= sol .- [0.1a * _SB_X[3](p[1]) * prod(Y[1], p[2:end]) for p in eachrow(P)]
+            return sol
+        end
+
+        prob = _sb_problem(g, backend)           # before there is any data
+        for a in (1.0, 2.0)
+            u = set!(a)
+            solve!(prob)
+            sol = g.physical[:, 2, 1]
+            @test maximum(abs, sol .- u) < 1e-8 * maximum(abs, u)
+            @test solve(_sb_problem(g, backend)).physical == sol
+            # and it is the field of the transforms with the same data
+            g.physical[:, 2, 1] .= u
+            spectralTransform!(g)
+            gridTransform!(g)
+            @test maximum(abs, g.physical[:, 2, 1] .- sol) < 5e-3 * maximum(abs, u)
+        end
+        ws = prob.workspace
+        same(ws, g) = @allocated _SB_SS._refresh_border!(ws, g)
+        same(ws, g)
+        @test same(ws, g) == 0
+
+        # a block system says that it cannot, once there is data (in x: when it is built)
+        if xname == "free"
+            eqs = [(1.0 * ∂_x^0 - 0.1 * ∂_x^2) * Field(g, "u") => 1.0]
+            err = try solve!(SpringsteelProblem(g, eqs; backend = :sparse)); nothing catch e; e end
+            @test err isa ArgumentError
+        end
+    end
+
+    # Wall data that no polynomial represents, converging with the spline in x.
+    @testset "R1T1X slopes varying in x" begin
+        errs = map((8, 16)) do nc
+            g = createGrid(SpringsteelGridParameters(geometry = "RiRk", iMin = 1.0, iMax = 3.0, num_cells = nc,
+                vars = Dict("f" => 1, "u" => 2), BCL = Dict("u" => _SB_CB.R1T0, "f" => _SB_CB.R0),
+                BCR = Dict("u" => _SB_CB.R1T0, "f" => _SB_CB.R0), kMin = 0.0, kMax = 2.0, num_cells_k = 6,
+                BCB = Dict("u" => _SB_CB.R1T1X, "f" => _SB_CB.R0), BCT = Dict("u" => _SB_CB.R1T1X, "f" => _SB_CB.R0)))
+            X(x) = sin(π * (x - 1))
+            x, P = g.ibasis.data[1, 2].mishPoints, getGridpoints(g)
+            set_wall_derivatives!(g, :bottom, "u", X.(x))
+            set_wall_derivatives!(g, :top, "u", 5 .* X.(x))
+            h(z) = z + z^2
+            g.physical[:, 1, 1] .= [(1 + 0.1π^2) * X(p[1]) * h(p[2]) for p in eachrow(P)]
+            maximum(abs, solve(_sb_problem(g)).physical .- [X(p[1]) * h(p[2]) for p in eachrow(P)])
+        end
+        @test errs[1] < 2e-2
+        @test errs[2] < errs[1] / 4      # second order, as with zero slopes: the collocation's own
+    end
+
     @testset "legacy operator form" begin
         g = _sb_grid("R", nothing)
         L = assemble_from_equation(g, "u"; d0 = 1.0, d_ii = -0.1)
