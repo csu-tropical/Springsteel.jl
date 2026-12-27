@@ -38,8 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   per-wavenumber borders and the centres were kept in plain `Dict`s without a lock: loading,
   coupling or relocating one grid in a task while another task transformed a different
   Fourier-azimuth grid could miss a border or crash. They are now copy-on-write: lookups take
-  one atomic load, no lock and no allocation (transform times unchanged), and only adding or
-  removing a grid's entry copies the table. One grid still belongs to one task at a time.
+  one atomic load, no lock and no allocation, and only adding or removing a grid's entry copies
+  the table. One grid still belongs to one task at a time.
 - **`relocate_grid!` of a multigrid with `embedded_in` did not record the move of its outermost
   patch**, whose `grid_center` stayed `(0.0, 0.0)` while the other patches' moved.
 - **`evaluate_unstructured`, `evaluate_grid_points` and `interpolate_to_grid` could return old
@@ -141,6 +141,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FIxxtransform`) applied an FFTW plan directly into an odd-length column view of the physical
   array, 8 bytes off the plan's alignment. Such buffers are now filled through the basis's own
   scratch vector (same values). New test file `odd_length_views.jl`.
+
+### Performance
+
+- **Transforms of a coupled Fourier-azimuth patch look its border up once per call**, not once per
+  wavenumber and level. Each lookup cost about 0.4 µs, half the time of `splineTransform!` on a
+  coupled child. Minimum times on RL and RLR children of 16 radial cells: `splineTransform!` 36 to
+  48 % shorter, `apply_interface_payload!` 15 to 18 times faster (RLR: 1.5 ms to 0.09 ms),
+  `gridTransform!` about 10 % on RLR. Results are bitwise unchanged, and so are uncoupled grids and
+  the Cartesian ones. A patch first coupled, or cleared, by another task while one of its
+  transforms runs keeps the state it had when the call began (one patch per task, as before).
 
 ## [1.5.0] - 2026-12-13
 

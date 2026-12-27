@@ -325,6 +325,8 @@ each of its tiles; for an ordinary patch this composition is the identity.
 !!! note "Threads and the wavenumber registry"
     Transforming one patch while other patches are being loaded, coupled or relocated in
     other tasks is safe: a registry lookup takes no lock and never sees a half-written table.
+    `splineTransform!` and `gridTransform!` look their patch up once, at the start of the call:
+    a patch coupled for the first time, or cleared, during the call keeps the state it had then.
     One patch belongs to one task at a time, though. Its border values and spline work arrays
     are written in place, so do not apply a payload to, relocate or save a patch while another
     task transforms that same patch.

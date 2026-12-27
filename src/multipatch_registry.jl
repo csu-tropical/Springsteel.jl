@@ -14,14 +14,17 @@
 # Layout: _WN_AHAT_REGISTRY[objectid(grid)] = Dict(v => Matrix(ahat_len, n_slots))
 # where n_slots = 1 + 2*kDim, column 1 = k=0, columns 2k..2k+1 = k real/imag.
 #
-# Threads. Every transform of a Fourier-azimuth grid looks its entry up, some of them once per
-# wavenumber and level, while another task may be registering a DIFFERENT grid (a nested child
-# being loaded, coupled or relocated). A plain `Dict` must not be read during an insertion: the
-# lookup can miss the entry (a zero border, silently) or crash. The registry is therefore
-# copy-on-write: a table, once published, is never changed. A writer copies it under the lock,
-# changes the copy and publishes that; a reader takes the current table with one atomic load,
-# without a lock, a wait or an allocation. Entries come and go only when a grid is first
-# coupled, loaded, relocated or cleared, so the copies are rare.
+# Threads. Every transform of a Fourier-azimuth grid looks its entry up, while another task may
+# be registering a DIFFERENT grid (a nested child being loaded, coupled or relocated). A plain
+# `Dict` must not be read during an insertion: the lookup can miss the entry (a zero border,
+# silently) or crash. The registry is therefore copy-on-write: a table, once published, is never
+# changed. A writer copies it under the lock, changes the copy and publishes that; a reader takes
+# the current table with one atomic load, without a lock, a wait or an allocation. Entries come
+# and go only when a grid is first coupled, loaded, relocated or cleared, so the copies are rare.
+#
+# `splineTransform!` and `gridTransform!` look their grid up once, at the start of the call, and
+# use that entry to the end (`_slot_borders`): whatever is registered or removed meanwhile, for
+# this or another grid, takes effect at the next call.
 #
 # What this does not cover: the MATRIX of a grid's border is written in place, and so are its
 # splines' work arrays. One grid belongs to one task at a time: do not apply a payload to,
@@ -122,6 +125,19 @@ grid has none. The payload kernels look it up once per variable.
 end
 
 """
+    _slot_borders(grid) -> Union{Dict{Int, Matrix{Float64}}, Nothing}
+    _slot_border(borders, v) -> Union{Matrix{Float64}, Nothing}
+
+The border matrices of all of `grid`'s variables (`nothing` when the grid has none), and the one
+of variable `v`. A transform looks the grid up ONCE, before its variable loop, and hands each
+variable's matrix to [`_load_slot_ahat!`](@ref): a lookup costs about 0.4 µs (it hashes the grid
+struct), which per wavenumber and level was half the time of `splineTransform!`.
+"""
+@inline _slot_borders(grid::SpringsteelGrid) = get(_WN_AHAT_REGISTRY, objectid(grid), nothing)
+@inline _slot_border(borders::Dict{Int, Matrix{Float64}}, v::Int) = borders[v]
+@inline _slot_border(::Nothing, ::Int) = nothing
+
+"""
     _load_slot_ahat!(spline, M, slot)
 
 Copy registry column `slot` (0-based) of `M` into `spline.ahat`: the restore that
@@ -135,6 +151,13 @@ Copy registry column `slot` (0-based) of `M` into `spline.ahat`: the restore tha
     return spline
 end
 @inline _load_slot_ahat!(spline::CubicBSpline.Spline1D, ::Nothing, ::Int) = spline
+
+# The reverse: write `spline.ahat` into registry column `slot` (0-based) of `W`.
+@inline function _store_slot_ahat!(W::Matrix{Float64}, slot::Int, spline::CubicBSpline.Spline1D)
+    n = length(spline.ahat)
+    copyto!(W, slot * n + 1, spline.ahat, 1, n)
+    return W
+end
 
 """
     _clear_wavenumber_ahat!(grid)
