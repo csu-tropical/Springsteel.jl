@@ -75,12 +75,15 @@ _rt_grid() = createGrid(SpringsteelGridParameters(geometry = "RL", iMin = 0.0, i
     @testset "lookups do not allocate" begin
         g = _rt_grid()
         _RT_SS._set_wavenumber_ahat!(g, 1, 0, zeros(g.params.b_iDim), 4)
-        look(g) = (s = 0.0; for i in 1:100
-                       _RT_SS._has_wavenumber_ahat(g) && (s += _RT_SS._get_wavenumber_ahat(g, 1, 0)[1])
-                       s += _RT_SS._wavenumber_ahat_matrix(g, 1)[1]
-                   end; s)
-        look(g)
-        @test (@allocated look(g)) == 0
+        # The sum goes to `out`: Julia 1.10 counts the box of a returned Float64 (16 bytes for any
+        # function, called from here), which is not the lookup's.
+        out = Ref(0.0)
+        look(out, g) = (for i in 1:100
+                            _RT_SS._has_wavenumber_ahat(g) && (out[] += _RT_SS._get_wavenumber_ahat(g, 1, 0)[1])
+                            out[] += _RT_SS._wavenumber_ahat_matrix(g, 1)[1]
+                        end; nothing)
+        look(out, g)
+        @test (@allocated look(out, g)) == 0
         # nor does writing a column of an existing entry (every slot of every nest step)
         a = zeros(g.params.b_iDim)
         put(g, a) = (for i in 1:100; _RT_SS._set_wavenumber_ahat!(g, 1, i % 4, a, 4); end)
