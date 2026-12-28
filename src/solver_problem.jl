@@ -284,12 +284,16 @@ mutable struct LocalLinearWorkspace
     M_eval_raw::Matrix{Float64}           # full-spectral → physical
     M_eval::Matrix{Float64}               # reduced-spectral → physical (post-gamma)
 
+    border::Union{Nothing, Matrix{Float64}}            # the grid's border data in x and, next,
+    walls::Union{Nothing, _SolverWalls}                # of the j and k splines, behind the next three
     ahat_total::Union{Nothing, Vector{Float64}}
     ahat_correction::Union{Nothing, Vector{Float64}}   # L_base * ahat_total
     phys_ahat::Union{Nothing, Vector{Float64}}         # M_eval_raw * ahat_total
 
     bc_rows::Vector{Int}                  # global BC row indices (post-gamma)
     bc_values::Vector{Float64}            # matching BC values
+    bc_border_rows::Union{Nothing, Matrix{Float64}}    # BC rows on the full spectral space (see _border_bc_values!)
+    bc_rhs::Vector{Float64}               # BC values less the border's part of the constraint
 
     L_bc::Matrix{Float64}                 # post-gamma, post-BC operator
     factorization::Any                    # cached LU / QR
@@ -314,8 +318,12 @@ Stateful linear-problem constructor. `eq` is `L*u => rhs` where:
   a `Vector{Float64}` (literal), or a `Number` (constant)
 
 BCs are pulled from the grid's per-variable BC spec. Builds and caches the
-lowered operator, gammaBC fold, eval matrix, BC rows, ahat correction, and
-LU factorisation so that repeated `solve!` calls only pay for the backsolve.
+lowered operator, gammaBC fold, eval matrix, BC rows, and LU factorisation so
+that repeated `solve!` calls only pay for the backsolve. The DATA of an
+inhomogeneous spline condition, in any direction (R3X: `set_boundary_values!`,
+`update_interface!`, `apply_interface_payload!`; R1T1X: `set_wall_derivatives!`;
+or `ahat` set on the splines), is read at every solve: it may change between
+solves, like the RHS, without building a new problem.
 
 Use `solve!(prob)` to run the solver and write into `grid.physical[:, u_idx, 1]`.
 """
@@ -323,6 +331,7 @@ function SpringsteelProblem(grid::AbstractGrid,
                              eq::Pair{TypedOperator, <:Any};
                              backend::Union{AbstractSolverBackend, Symbol} = :auto,
                              preconditioner = :default)
+    _require_tensor_grid(grid)
     top  = eq.first
     rhs0 = eq.second
     isempty(top.terms) && throw(ArgumentError("Empty TypedOperator LHS"))
@@ -367,6 +376,7 @@ function SpringsteelProblem(grid::AbstractGrid,
                              eqs::Vector{<:Pair{TypedOperator,<:Any}};
                              backend::Union{AbstractSolverBackend, Symbol} = :auto,
                              preconditioner = :default)
+    _require_tensor_grid(grid)
     isempty(eqs) && throw(ArgumentError("Empty equation list"))
     backend_inst = _resolve_backend(backend, grid)
     backend_inst = _attach_preconditioner(backend_inst, preconditioner)
@@ -419,7 +429,9 @@ function _build_local_linear_workspace(grid::AbstractGrid,
     n_phys = size(L_base, 1)
 
     # R3X ahat background
-    ahat_total = _build_ahat_total(grid, var_idx)
+    border = _solver_border(grid, var_idx)
+    walls = _solver_walls(grid, var_idx)
+    ahat_total = _build_ahat_total(grid, var_idx, border, walls)
     ahat_correction = ahat_total === nothing ? nothing : L_base * ahat_total
 
     # gammaBC fold (spline side)
@@ -437,22 +449,16 @@ function _build_local_linear_workspace(grid::AbstractGrid,
         f_tmp .-= ahat_correction
     end
     L_tmp = copy(L_base)
-    L_bc, f_bc0, _ = _apply_all_bcs(grid, L_tmp, f_tmp, var_idx, var)
+    L_bc, f_bc0, _, bc_rows = _apply_all_bcs(grid, L_tmp, f_tmp, var_idx, var)
 
-    # Recover BC row indices + values by comparing the operator row before
-    # and after `_apply_all_bcs`. Operator-side detection catches homogeneous
-    # Dirichlet / Neumann BCs that an f-diff baseline misses (the f-value at
-    # a homogeneous BC row equals the baseline, so f-diff returns zero rows).
-    # BC values themselves come from f_bc0[r], which _apply_all_bcs writes as
-    # `bc_val - ahat_correction[r]` when ahat is present.
-    bc_rows  = Int[]
-    bc_values = Float64[]
-    @inbounds for r in 1:n_phys
-        if _row_is_bc(L_bc, L_base, r, gammaBC_T)
-            push!(bc_rows, r)
-            push!(bc_values, f_bc0[r])
-        end
-    end
+    # `_apply_all_bcs` has put the conditions' values into f_bc0 at these rows: they do not
+    # depend on the border data.
+    bc_values = f_bc0[bc_rows]
+
+    bc_border_rows = ahat_total === nothing || isempty(bc_rows) ? nothing :
+                     _border_wall_rows(grid, var_idx, var, bc_rows, n_phys)
+    bc_rhs = copy(bc_values)
+    _border_bc_values!(bc_rhs, bc_values, bc_border_rows, ahat_total)
 
     # Cache factorisation (dispatched on backend)
     F = _factorize_operator(backend, L_bc)
@@ -464,8 +470,8 @@ function _build_local_linear_workspace(grid::AbstractGrid,
 
     return LocalLinearWorkspace(field, rhs_source, n_phys,
                                  L_base, gammaBC_T, M_eval_raw, M_eval,
-                                 ahat_total, ahat_correction, phys_ahat,
-                                 bc_rows, bc_values,
+                                 border, walls, ahat_total, ahat_correction, phys_ahat,
+                                 bc_rows, bc_values, bc_border_rows, bc_rhs,
                                  L_bc, F,
                                  f_work, a_raw, phys_out)
 end
@@ -478,9 +484,13 @@ end
     solve!(prob::SpringsteelProblem) -> SpringsteelProblem
 
 Stateful solve that reuses `prob.workspace`. Refreshes each RHS (from the
-grid if given as a `Symbol`), applies cached ahat/BC corrections, backsolves
+grid if given as a `Symbol`), applies the ahat/BC corrections, backsolves
 against the cached factorisation, and writes each variable's physical-space
 solution into `prob.grid.physical[:, var_idx, 1]`. Returns `prob`.
+
+The solution satisfies the border data that the grid holds NOW. The corrections
+derived from it are kept, and recomputed (two matrix-vector products) only when
+it has changed since the last solve.
 """
 function solve!(prob::SpringsteelProblem)
     ws = prob.workspace
@@ -495,6 +505,35 @@ function solve!(prob::SpringsteelProblem)
         error("Unknown workspace type: $(typeof(ws))")
     end
     return prob
+end
+
+# Border data written since the last solve (a payload applied to a coupled child, a new
+# `set_boundary_values!`): derive the corrections from it again.
+function _refresh_border!(ws::LocalLinearWorkspace, grid::AbstractGrid)
+    border, walls = ws.border, ws.walls
+    border === nothing && walls === nothing && return nothing
+    v = ws.field.var_idx
+    new_border = border !== nothing && _border_changed(border, grid, v)
+    new_walls = walls !== nothing &&
+        (_wall_differs(walls.j, grid.jbasis, grid, v) || _wall_differs(walls.k, grid.kbasis, grid, v))
+    new_border || new_walls || return nothing
+    new_border && _copy_solver_border!(border, _mode_splines(grid.ibasis.data, v))
+    new_walls && (ws.walls = _solver_walls(grid, v))
+    ws.ahat_total = _build_ahat_total(grid, v, border, ws.walls)
+    mul!(ws.ahat_correction, ws.L_base, ws.ahat_total)
+    mul!(ws.phys_ahat, ws.M_eval_raw, ws.ahat_total)
+    _border_bc_values!(ws.bc_rhs, ws.bc_values, ws.bc_border_rows, ws.ahat_total)
+    return nothing
+end
+
+# A wall condition constrains the whole field, border included; the unknowns are what is left
+# after the border is taken out. So the border's own wall value goes to the right-hand side.
+# `rows === nothing`: every prescribed value is zero, and so is the border's.
+_border_bc_values!(rhs, values, ::Nothing, ahat_total) = rhs
+function _border_bc_values!(rhs::Vector{Float64}, values::Vector{Float64},
+                            rows::Matrix{Float64}, ahat_total::Vector{Float64})
+    copyto!(rhs, values)
+    return mul!(rhs, rows, ahat_total, -1.0, 1.0)
 end
 
 # The hot path: stateful solve using cached workspace.
@@ -515,15 +554,16 @@ function _compute_local_linear!(prob::SpringsteelProblem, ws::LocalLinearWorkspa
     _fetch_rhs!(ws.f_work, ws.rhs_source, grid, n_phys)
 
     # 2) R3X ahat correction
+    _refresh_border!(ws, grid)
     if ws.ahat_correction !== nothing
         @inbounds @simd for r in 1:length(ws.f_work)
             ws.f_work[r] -= ws.ahat_correction[r]
         end
     end
 
-    # 3) Overwrite BC rows with cached BC values
+    # 3) Overwrite BC rows with the BC values (less the border's part)
     @inbounds for (idx, r) in enumerate(ws.bc_rows)
-        ws.f_work[r] = ws.bc_values[idx]
+        ws.f_work[r] = ws.bc_rhs[idx]
     end
 
     # 4) Backsolve (this is the only unavoidable cost)
@@ -622,9 +662,9 @@ function _build_block_linear_workspace(grid::AbstractGrid,
 
     # Reject R3X for now — multi-var path doesn't plumb ahat yet.
     for f in fields
-        _build_ahat_total(grid, f.var_idx) === nothing || throw(ArgumentError(
+        _solver_border(grid, f.var_idx) === nothing || throw(ArgumentError(
             "Block-system S3 does not yet support R3X inhomogeneous BCs " *
-            "(variable `$(f.var_name)` has non-zero ahat). Use the " *
+            "(variable `$(f.var_name)` has an inhomogeneous border). Use the " *
             "single-variable path or wait for S4."))
     end
 
@@ -680,7 +720,7 @@ function _build_block_linear_workspace(grid::AbstractGrid,
 
     # Collect BC rows + values per unknown. We re-use _apply_all_bcs on the
     # diagonal cell to extract which rows got replaced and what values were
-    # placed there (matching the S2 technique). The replacement matrix (M_eval
+    # placed there. The replacement matrix (M_eval
     # or M_deriv) is reconstructed per-row into the correct column block,
     # with the remaining columns zeroed.
     bc_rows_global = Int[]
@@ -703,22 +743,19 @@ function _build_block_linear_workspace(grid::AbstractGrid,
 
         L_jj_raw = assemble_operator(grid, diag_terms, var)
         f_zero = zeros(n_phys)
-        L_jj_bc, f_jj_bc, _ =
+        L_jj_bc, f_jj_bc, _, wall_rows =
             _apply_all_bcs(grid, copy(L_jj_raw), f_zero, fld.var_idx, var)
 
-        # f_jj_bc rows that changed from 0 are BC rows.
-        for r in 1:n_phys
-            if f_jj_bc[r] != 0.0 || _row_is_bc(L_jj_bc, L_jj_raw, r, gammaBC_Ts[j])
-                # Overwrite the corresponding row in L_full. The correct
-                # replacement row is L_jj_bc[r, :] in the j'th column block,
-                # zeros elsewhere.
-                global_row = (j - 1) * n_phys + r
-                @views L_full[global_row, :] .= 0.0
-                cols = (col_offsets[j] + 1):col_offsets[j+1]
-                @views L_full[global_row, cols] .= L_jj_bc[r, :]
-                push!(bc_rows_global, global_row)
-                push!(bc_values, f_jj_bc[r])
-            end
+        for r in wall_rows
+            # Overwrite the corresponding row in L_full. The correct
+            # replacement row is L_jj_bc[r, :] in the j'th column block,
+            # zeros elsewhere.
+            global_row = (j - 1) * n_phys + r
+            @views L_full[global_row, :] .= 0.0
+            cols = (col_offsets[j] + 1):col_offsets[j+1]
+            @views L_full[global_row, cols] .= L_jj_bc[r, :]
+            push!(bc_rows_global, global_row)
+            push!(bc_values, f_jj_bc[r])
         end
     end
 
@@ -743,22 +780,6 @@ function _build_block_linear_workspace(grid::AbstractGrid,
                                  f_work, a_raw, phys_out)
 end
 
-# Detect BC rows whose RHS happened to be zero (e.g. homogeneous Dirichlet).
-# In that case the f-difference trick misses them, but the L row will have
-# been replaced by an M_eval row that generally disagrees with the folded
-# raw-row version. Compares the row of the BC'd operator against the row of
-# `L_jj_raw * gammaBC_T` (or raw if no gamma).
-function _row_is_bc(L_bc::Matrix{Float64}, L_raw::Matrix{Float64}, r::Int,
-                    gammaBC_T::Union{Nothing,Matrix{Float64}})
-    if gammaBC_T === nothing
-        @views return L_bc[r, :] != L_raw[r, :]
-    else
-        # Compare L_bc[r, :] against (L_raw * gammaBC_T)[r, :] = L_raw[r, :] * gammaBC_T
-        @views raw_folded = L_raw[r, :]' * gammaBC_T
-        @views return vec(raw_folded) != L_bc[r, :]
-    end
-end
-
 function _solve_block_linear!(prob::SpringsteelProblem, ws::BlockLinearWorkspace)
     _compute_block_linear!(prob, ws)
     _writeback_block_linear!(prob.grid, ws)
@@ -770,6 +791,15 @@ function _compute_block_linear!(prob::SpringsteelProblem, ws::BlockLinearWorkspa
     grid   = prob.grid
     n_phys = ws.n_phys
     n_eq   = ws.n_eq
+
+    # Data of the j / k splines is refused like a border in x, but only once there is any: the
+    # condition with zero data is the homogeneous one.
+    for f in ws.fields
+        walls = _solver_walls(grid, f.var_idx)
+        walls === nothing || _walls_zero(walls) || throw(ArgumentError(
+            "Block systems do not support inhomogeneous R3X / R1T1X data on the j or k direction " *
+            "(variable `$(f.var_name)`). Use the single-variable path."))
+    end
 
     # 1) Fill f_work with each equation's RHS
     for i in 1:n_eq
@@ -834,18 +864,12 @@ function _solve_to_snapshot(prob::SpringsteelProblem, ws::LocalLinearWorkspace)
     sol_grid = _subgrid_for_solution(prob.grid, [var_name])
     _writeback_local_linear!(sol_grid, ws, 1)
 
-    # Reconstruct full-spectral coefficients (unfold gammaBC + ahat) and
-    # write them into the solution grid's spectral slot so `sol.coefficients`
-    # views match what legacy `solve` used to return.
+    # Reconstruct the full operator coefficients (unfold gammaBC + ahat)
     a = ws.gammaBC_T === nothing ? copy(ws.a_raw) : ws.gammaBC_T * ws.a_raw
     if ws.ahat_total !== nothing
         a .+= ws.ahat_total
     end
-    @inbounds for r in 1:size(sol_grid.spectral, 1)
-        sol_grid.spectral[r, 1] = a[r]
-    end
-
-    return SpringsteelSolution(sol_grid, 1, true)
+    return _solution(sol_grid, prob.grid, [var_name], reshape(a, :, 1), true)
 end
 
 function _solve_to_snapshot(prob::SpringsteelProblem, ws::BlockLinearWorkspace)
@@ -855,17 +879,13 @@ function _solve_to_snapshot(prob::SpringsteelProblem, ws::BlockLinearWorkspace)
     sol_grid = _subgrid_for_solution(prob.grid, var_names)
     _writeback_block_linear!(sol_grid, ws, collect(1:length(var_names)))
 
-    # Per-unknown spectral reconstruction. Block systems don't currently
+    # Per-unknown coefficient reconstruction. Block systems don't currently
     # support R3X ahat, and gammaBC is per-unknown.
-    for j in 1:ws.n_eq
-        cols = (ws.col_offsets[j] + 1):ws.col_offsets[j+1]
-        @views a_j_reduced = ws.a_raw[cols]
+    A = map(1:ws.n_eq) do j
+        a_j_reduced = ws.a_raw[(ws.col_offsets[j] + 1):ws.col_offsets[j+1]]
         gT = ws.gammaBC_Ts[j]
-        a_j_full = gT === nothing ? Vector{Float64}(a_j_reduced) : gT * a_j_reduced
-        @inbounds for r in 1:length(a_j_full)
-            sol_grid.spectral[r, j] = a_j_full[r]
-        end
+        gT === nothing ? a_j_reduced : gT * a_j_reduced
     end
 
-    return SpringsteelSolution(sol_grid, 1, true)
+    return _solution(sol_grid, prob.grid, var_names, reduce(hcat, reshape.(A, :, 1)), true)
 end

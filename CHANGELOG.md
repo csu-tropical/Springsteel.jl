@@ -11,6 +11,119 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`save_grid` / `load_grid` lost the border of a nested child.** The boundary data of an
+  inhomogeneous condition is kept outside `params`, `spectral` and `physical`, and none of it
+  was written: the R3X border coefficients of a child patch or of `set_boundary_values!` (each
+  i-spline's `ahat` on R, RR, RZ, RiRk, RRR; the per-wavenumber registry on RL, RLZ, RLR, SL,
+  SLZ, SLR), the R1T1X wall derivatives of `set_wall_derivatives!` (RiRk), inhomogeneous j- and
+  k-splines, and coefficient lower bounds set at run time (`set_lower_bound!`). The stored arrays
+  were right, but every transform, interpolation or regular-grid output of the RELOADED grid used
+  a zero border (6.8 m/s error in u near the border of a nested RLR vortex child). All of it is
+  now saved and restored, and the reloaded grid transforms bitwise as the saved one (same
+  process; another process may choose other FFTW plans). Grids without such data are bitwise
+  unchanged. New test file `save_load_border.jl` (group `multipatch`).
+  - The centre of a relocated patch (`grid_center`; RL, RLZ, RLR) was lost in the same way: a
+    moved patch came back at `(0.0, 0.0)`. It is saved and restored too, and the next
+    `relocate_grid!` accumulates on it. No transform reads the centre.
+  - File format 1.2: the 1.1 contents plus the groups `border` and `bounds` and the key
+    `grid_center`. Older Springsteel versions read a new file as they read their own (the
+    additions are ignored: zero border, no warning).
+  - Files of format 1.0/1.1 still load. They cannot say what the border was: if the grid has an
+    R3X or R1T1X condition, `load_grid` warns and leaves it zero, to be set again from the parent.
+    The new `grid_border_status(filename)` returns `:stored`, `:homogeneous` (nothing to store),
+    `:unset` (the condition exists but no data had been given when the grid was saved) or
+    `:unknown` (an older file of such a grid). Run-time bounds missing from an older file are not
+    detectable, nor is a lost centre: it loads as `(0.0, 0.0)`, without a warning.
+- **The registries of per-grid state can be read while another task writes them.** The
+  per-wavenumber borders and the centres were kept in plain `Dict`s without a lock: loading,
+  coupling or relocating one grid in a task while another task transformed a different
+  Fourier-azimuth grid could miss a border or crash. They are now copy-on-write: lookups take
+  one atomic load, no lock and no allocation, and only adding or removing a grid's entry copies
+  the table. One grid still belongs to one task at a time.
+- **`relocate_grid!` of a multigrid with `embedded_in` did not record the move of its outermost
+  patch**, whose `grid_center` stayed `(0.0, 0.0)` while the other patches' moved.
+- **`evaluate_unstructured`, `evaluate_grid_points` and `interpolate_to_grid` could return old
+  values** on RL, RLZ, RLR, SL, SLZ and SLR. Their radial solves are cached per grid and
+  variable, and the cache was validated by a hash of the spectral column alone. Two changes went
+  unseen:
+  - a changed border (a payload applied to a coupled child, its removal, or `ahat` set on the
+    splines) with the same spectral coefficients: the evaluation used the old border (0.0015
+    instead of 0.60 near the border of an RL child). `gridTransform!` was right;
+  - a changed spectral coefficient of a column of 8192 or more, coupled or not: Base's `hash`
+    reads only a sample of such an array (on an RLR grid with 18 239 coefficients, 191 of 286
+    single-coefficient changes tried were missed). A transform that changes every coefficient was
+    always seen.
+
+  An entry now keeps the spectral column and the border it was solved from and is used only while
+  both are the same bit for bit. Nothing has to be invalidated by the caller. Evaluations of an
+  unchanged grid allocate as before and find their entry 3 to 7 times faster on grids of up to
+  50 000 coefficients per variable (the same at 670 000). New test file
+  `evaluate_border_cache.jl` (group `multipatch`).
+- **`splineTransform!` on a coupled (R3X) RLZ, SL, SLZ or SLR patch ignored each wavenumber's
+  border.** The B to A step of the tiled path solved every wavenumber and vertical level with
+  whatever `ahat` the shared radial spline last held; `tileTransform!` then gave fields that differed
+  from `gridTransform!` by up to the size of the field. Both methods (whole patch, patch and tile)
+  now load the border of each slot, as those of RL and RLR have done since 1.1, with one lookup per
+  call and no new allocation. RL, RLR and patches without a border are bitwise unchanged. New test
+  file `coupled_spline_transform.jl` (group `multipatch`).
+- **`interpolate_to_grid` / `interpolate_to_grid!` between two grids of the same geometry, without a
+  `coordinate_map`:**
+  - RL to RL and SL to SL threw a `BoundsError` (they were sent to the RR path); they now go through
+    `evaluate_unstructured`, as RLZ, RLR, SLZ and SLR do, and see a coupled source's border;
+  - RRR to RRR read the radial splines with the j and k modes exchanged: wrong for a source with an
+    inhomogeneous border (error of 224 on a field of size 13), unnoticed without one;
+  - RR, RZ and RRR threw a `DomainError` for a target that reaches past the source, whatever
+    `out_of_bounds` said; the documented `NaN` or fill value is now returned.
+
+  Other results are bitwise unchanged. New test file `same_geometry_interpolation.jl` (group
+  `interpolation`).
+- **`SpringsteelProblem` with an inhomogeneous border (R3X) on Cartesian grids:**
+  - the workspace kept the border of the moment it was built: `solve!` / `solve` after a new
+    `set_boundary_values!` or interface payload used the old one. The border is now compared at every
+    solve and its corrections are recomputed when it changed; an unchanged one costs a comparison,
+    without allocating;
+  - on RR, RiRk and RRR the border was put into the system in the wrong space (the
+    B-coefficients that the modes carry, where the operator matrices take A-coefficients): errors of
+    the size of the field from the first solve. In 1.5.0 this affected borders coupled from a parent
+    patch; `set_boundary_values!` on RR and RiRk had the opposite error (see below), and the two
+    cancelled. RZ with a non-R0 vertical condition now applies that condition to the border as
+    `gridTransform!` does.
+
+  R grids, RZ grids with R0 verticals and every problem without such a border are bitwise unchanged
+  while the border stays the same. New test file `solver_border.jl` (group `solver_problem`).
+  - an R3X border on RZ together with a non-zero Chebyshev wall value or slope: the wall value was
+    imposed on top of the border's own, wrong near the border (0.64 on a field of 10);
+  - R3X and R1T1X data on the j and k splines (RR, RiRk, RRR) was ignored: solved as the homogeneous
+    condition, an error of up to the size of the field. It is now read at every solve, like a border
+    in i. Block systems, which cannot use it, throw an `ArgumentError` when they are solved with
+    non-zero data.
+- **`SpringsteelProblem` took ordinary points for wall points.** The rows that hold a Chebyshev wall
+  condition were found by comparing each row of the operator with the same product computed another way,
+  to the last bit. Whether the two agree depends on the processor and the size of the matrix. Where they
+  did not, the equation of that point was solved with a right-hand side of zero, without an error. Seen
+  on RR and RiRk on x86-64 (1 to 7 % of the points; an error 6 to 9 times the right one) and on RRR
+  on x86-64 and Apple arm64 (6 to 45 % of the points; an error 11 times the right one). The rows are now
+  recorded where the condition is imposed. This also imposes a homogeneous Dirichlet condition whose row is
+  the same as the operator's (`1.0 * ∂ᵢ^0 * u => f` with `u = 0` at the walls gave `u = f` there).
+- **`SpringsteelProblem` refuses RL, RLZ, RLR, SL, SLZ and SLR grids** with an `ArgumentError`, as does
+  `assemble_operator`. Their rings differ from radius to radius, and the solver took the first one for
+  all: a problem of 756 points was solved for 144, without an error. `operator_matrix` still works.
+- **`solve(prob).grid` can be passed to `gridTransform!`, as documented.** Its `spectral` held the
+  operator's coefficients in the operator's order, not the grid's B-coefficients, and the transform gave
+  a field of another size altogether; the border and wall data were missing too. `sol.coefficients` and
+  `sol.physical` are the same numbers as before, except that `sol.coefficients` on a grid with
+  `b_kDim < kDim` is no longer cut short. Code that read the operator's coefficients from
+  `sol.grid.spectral` has to read `sol.coefficients`. New test file `solution_grid.jl` (group
+  `solver_problem`).
+- **Tiles of SL, SLZ and SLR patches sit on the patch's rings.** Every tile but the last had fewer points
+  per ring than the patch and every tile but the first had other azimuths, so the tiles did not sum to the
+  patch's coefficients (7.6e-4 on 0.24). Results of tiled spherical runs change: more points in the inner
+  tiles, and `patchOffsetL` of a spherical tile is now such that `iDim + patchOffsetL` is the patch's
+  number of latitudes. Untiled patches and the cylindrical grids are bitwise unchanged. New test file
+  `spherical_tiles.jl` (group `tiling`).
+- **`interpolate_to_grid!` between two grids of one geometry takes `coordinate_map`**, as
+  `interpolate_to_grid` does, and a map between two R grids no longer throws. The guide's example of a map
+  used a matrix of points; a map takes the coordinates of one point.
 - **Output only: `regularGridTransform` of a coupled (R3X-pinned) patch on RL, RLZ, RLR, SL,
   SLZ, SLR ignored each wavenumber's border coefficients.** These grids solve every
   wavenumber (and every vertical level) of a variable on the same few radial splines, so a
@@ -93,6 +206,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FIxxtransform`) applied an FFTW plan directly into an odd-length column view of the physical
   array, 8 bytes off the plan's alignment. Such buffers are now filled through the basis's own
   scratch vector (same values). New test file `odd_length_views.jl`.
+
+### Performance
+
+- **Transforms of a coupled Fourier-azimuth patch look its border up once per call**, not once per
+  wavenumber and level. Each lookup cost about 0.4 µs, half the time of `splineTransform!` on a
+  coupled child. Minimum times on RL and RLR children of 16 radial cells: `splineTransform!` 36 to
+  48 % shorter, `apply_interface_payload!` 15 to 18 times faster (RLR: 1.5 ms to 0.09 ms),
+  `gridTransform!` about 10 % on RLR. Results are bitwise unchanged, and so are uncoupled grids and
+  the Cartesian ones. A patch first coupled, or cleared, by another task while one of its
+  transforms runs keeps the state it had when the call began (one patch per task, as before).
 
 ## [1.5.0] - 2026-12-13
 

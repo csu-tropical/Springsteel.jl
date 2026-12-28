@@ -227,6 +227,7 @@ read_physical_grid
 check_grid_dims
 save_grid
 load_grid
+grid_border_status
 read_netcdf
 write_netcdf
 ```

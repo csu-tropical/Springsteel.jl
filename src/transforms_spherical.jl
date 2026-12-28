@@ -241,16 +241,15 @@ function gridTransform(grid::_SLGrid, physical::Array{real}, spectral::Array{rea
     spline_rr      = sc.spline_rr
     spline_scratch = sc.spline_scratch
 
-    has_wn_ahat = _has_wavenumber_ahat(grid)
+    borders = _slot_borders(grid)
 
     for v in 1:size(spectral, 2)
+        M = _slot_border(borders, v)
 
         # ── Wavenumber 0 ─────────────────────────────────────────────────────
         isp0 = grid.ibasis.data[1, v]
         copyto!(isp0.b, view(spectral, 1:b_iDim, v))
-        if has_wn_ahat
-            isp0.ahat .= _get_wavenumber_ahat(grid, v, 0)
-        end
+        _load_slot_ahat!(isp0, M, 0)
         SAtransform!(isp0)
         SItransform!(isp0)
         SIxtransform(isp0, spline_scratch)
@@ -273,9 +272,7 @@ function gridTransform(grid::_SLGrid, physical::Array{real}, spectral::Array{rea
             p2 = p * b_iDim
             ispR = grid.ibasis.data[2, v]
             copyto!(ispR.b, view(spectral, p1:p2, v))
-            if has_wn_ahat
-                ispR.ahat .= _get_wavenumber_ahat(grid, v, p)
-            end
+            _load_slot_ahat!(ispR, M, p)
             SAtransform!(ispR)
             SItransform!(ispR)
             SIxtransform(ispR, spline_scratch)
@@ -291,9 +288,7 @@ function gridTransform(grid::_SLGrid, physical::Array{real}, spectral::Array{rea
             p2 = (p + 1) * b_iDim
             ispI = grid.ibasis.data[3, v]
             copyto!(ispI.b, view(spectral, p1:p2, v))
-            if has_wn_ahat
-                ispI.ahat .= _get_wavenumber_ahat(grid, v, p + 1)
-            end
+            _load_slot_ahat!(ispI, M, p + 1)
             SAtransform!(ispI)
             SItransform!(ispI)
             SIxtransform(ispI, spline_scratch)
@@ -625,10 +620,11 @@ function gridTransform(grid::_SLZGrid, physical::Array{real}, spectral::Array{re
     ringBuffer     = sc.ringBuffer
     spline_scratch = sc.spline_scratch
 
-    has_wn_ahat = _has_wavenumber_ahat(grid)
+    borders = _slot_borders(grid)
     slots_per_z = 1 + 2 * kDim_wn
 
     for v in 1:size(spectral, 2)
+        M = _slot_border(borders, v)
         kcol = grid.kbasis.data[v]
         for dr in 0:2
 
@@ -641,9 +637,7 @@ function gridTransform(grid::_SLZGrid, physical::Array{real}, spectral::Array{re
                 # Wavenumber 0
                 isp0 = grid.ibasis.data[1, v]
                 copyto!(isp0.b, view(spectral, r1:r2, v))
-                if has_wn_ahat
-                    isp0.ahat .= _get_wavenumber_ahat(grid, v, z_slot_base + 0)
-                end
+                _load_slot_ahat!(isp0, M, z_slot_base + 0)
                 SAtransform!(isp0)
                 if dr == 0
                     SItransform!(isp0)
@@ -674,9 +668,7 @@ function gridTransform(grid::_SLZGrid, physical::Array{real}, spectral::Array{re
 
                     ispR = grid.ibasis.data[2, v]
                     copyto!(ispR.b, view(spectral, p1:p2, v))
-                    if has_wn_ahat
-                        ispR.ahat .= _get_wavenumber_ahat(grid, v, z_slot_base + 1 + p)
-                    end
+                    _load_slot_ahat!(ispR, M, z_slot_base + 1 + p)
                     SAtransform!(ispR)
                     if dr == 0
                         SItransform!(ispR)
@@ -699,9 +691,7 @@ function gridTransform(grid::_SLZGrid, physical::Array{real}, spectral::Array{re
                     p2 = p1 + b_iDim - 1
                     ispI = grid.ibasis.data[3, v]
                     copyto!(ispI.b, view(spectral, p1:p2, v))
-                    if has_wn_ahat
-                        ispI.ahat .= _get_wavenumber_ahat(grid, v, z_slot_base + 1 + p + 1)
-                    end
+                    _load_slot_ahat!(ispI, M, z_slot_base + 1 + p + 1)
                     SAtransform!(ispI)
                     if dr == 0
                         SItransform!(ispI)
@@ -1337,10 +1327,11 @@ function gridTransform(grid::_SLRGrid, physical::Array{real}, spectral::Array{re
     spline_scratch  = Vector{Float64}(undef, iDim)
     kspline_scratch = Vector{Float64}(undef, kDim)
 
-    has_wn_ahat = _has_wavenumber_ahat(grid)
+    borders = _slot_borders(grid)
     slots_per_z = 1 + 2 * kDim_wn
 
     for v in 1:size(spectral, 2)
+        M = _slot_border(borders, v)
         kspl = grid.kbasis.data[v]
         for dr in 0:2
             for z_b in 1:b_kDim
@@ -1350,9 +1341,7 @@ function gridTransform(grid::_SLRGrid, physical::Array{real}, spectral::Array{re
 
                 isp0 = grid.ibasis.data[1, v]
                 copyto!(isp0.b, view(spectral, r1:r2, v))
-                if has_wn_ahat
-                    isp0.ahat .= _get_wavenumber_ahat(grid, v, z_slot_base + 0)
-                end
+                _load_slot_ahat!(isp0, M, z_slot_base + 0)
                 SAtransform!(isp0)
                 if dr == 0
                     SItransform!(isp0)
@@ -1381,9 +1370,7 @@ function gridTransform(grid::_SLRGrid, physical::Array{real}, spectral::Array{re
 
                     ispR = grid.ibasis.data[2, v]
                     copyto!(ispR.b, view(spectral, p1:p2, v))
-                    if has_wn_ahat
-                        ispR.ahat .= _get_wavenumber_ahat(grid, v, z_slot_base + 1 + p)
-                    end
+                    _load_slot_ahat!(ispR, M, z_slot_base + 1 + p)
                     SAtransform!(ispR)
                     if dr == 0
                         SItransform!(ispR)
@@ -1406,9 +1393,7 @@ function gridTransform(grid::_SLRGrid, physical::Array{real}, spectral::Array{re
                     p2 = p1 + b_iDim - 1
                     ispI = grid.ibasis.data[3, v]
                     copyto!(ispI.b, view(spectral, p1:p2, v))
-                    if has_wn_ahat
-                        ispI.ahat .= _get_wavenumber_ahat(grid, v, z_slot_base + 1 + p + 1)
-                    end
+                    _load_slot_ahat!(ispI, M, z_slot_base + 1 + p + 1)
                     SAtransform!(ispI)
                     if dr == 0
                         SItransform!(ispI)

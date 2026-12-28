@@ -5,9 +5,8 @@ CurrentModule = Springsteel
 # Solver Framework
 
 The Springsteel solver framework assembles and solves linear boundary
-value problems on any supported grid geometry, using the grid's native
-basis (B-spline / Fourier / Chebyshev / mixed). It provides two usage
-styles depending on your needs:
+value problems using the grid's native basis (B-spline / Fourier /
+Chebyshev / mixed). It provides two usage styles depending on your needs:
 
 - a **declarative operator algebra DSL** (`(∂_x^2 + ∂_y^2) * u => :f`)
   that reads like the underlying mathematics and caches a workspace for
@@ -18,6 +17,16 @@ styles depending on your needs:
 
 Both styles flow through the same workspace-based solver path —
 they differ only in how the problem is constructed.
+
+!!! note "Supported geometries"
+    The operator is a tensor product of one basis per direction, so the solver
+    works on the Cartesian geometries: `R`, `RR`, `RZ`, `RiRk`, `RRR`, `L`, `LL`,
+    `LLZ`, `Z`, `ZZ`, `ZZZ`. On `RL`, `RLZ`, `RLR`, `SL`, `SLZ` and `SLR` every ring
+    has its own number of points; `SpringsteelProblem` refuses these grids with an
+    `ArgumentError`. (Up to v1.5.0 it accepted them and solved for the wrong
+    points.) An axisymmetric problem can be solved on `R`, `RZ` or `RiRk` with the
+    `1/r` terms as coefficients, another azimuthal wavenumber `k` with its
+    `-k²/r²` term as well.
 
 ## Quick start
 
@@ -83,7 +92,7 @@ Pair-based constructor.
 
 ```julia
 L = ∂_x^2 + ∂_y^2                     # 2D Cartesian Laplacian
-L = ∂_r^2 + (1/r) * ∂_r                # cylindrical radial Laplacian
+L = ∂_x^2 + (1 ./ r) * ∂_x            # radial Laplacian on an R grid whose x is the radius r
 L = α * ∂_x^2 + β * ∂_x + γ            # varying coefficients
 ```
 
@@ -121,6 +130,10 @@ these in geometry-agnostic code:
 | `∂_r`  | `d_r`     | —         | `:i`        | —         |
 | `∂_θ`  | `d_theta` | —         | `:j`        | `:i` (colatitude) |
 | `∂_λ`  | `d_lambda`| —         | `:j`        | `:j` (azimuth) |
+
+The cylindrical and spherical names belong to grids that the solver does not
+support (see the note above); in a problem, use `∂_x` and `∂_z`, or the generic
+atoms, also when the coordinate is a radius.
 
 Powers build second derivatives: `∂_x^2`, `∂_r^2`, etc. Products build
 mixed partials: `∂_x * ∂_y` is `∂²/∂x∂y`.
@@ -242,8 +255,9 @@ Both entry points work with every linear backend
 SpringsteelSolution
 ```
 
-`sol.physical` and `sol.coefficients` are views into the owned solution
-grid — no data is duplicated inside the Solution itself. `sol.grid` can
+`sol.physical` is a view into the owned solution grid. `sol.coefficients` are
+the coefficients of the operator's own basis; `sol.grid.spectral` holds the
+grid's B-coefficients, which are other numbers. `sol.grid` can
 be passed directly to downstream operations like
 [`gridTransform!`](@ref), [`evaluate_unstructured`](@ref),
 [`regularGridTransform`](@ref), or [`write_grid`](@ref).
@@ -379,8 +393,9 @@ assembles the full block operator and factorises it once. Each call to
 `solve!` refreshes the per-equation RHS slices, overwrites BC rows, and
 writes back per-variable into the grid.
 
-Block systems do not currently support R3X inhomogeneous BCs; use the
-single-variable path for problems that need the `ahat` correction.
+Block systems do not currently support inhomogeneous spline data (R3X, R1T1X);
+use the single-variable path. A problem with an R3X border on the i-direction is
+refused when it is built, non-zero data on the j- or k-direction when it is solved.
 
 ## Boundary conditions
 
@@ -392,8 +407,20 @@ them at problem construction time:
   constraint into the operator, reducing the system size by the BC rank.
 - **Chebyshev** — the boundary row of the assembled operator is replaced
   with an evaluation or derivative constraint row; the RHS at that row
-  is overwritten with the BC value.
+  is overwritten with the BC value. On `RZ` the system has more rows than
+  unknowns, so these rows are met in the least-squares sense only: closely for a
+  right-hand side that agrees with the conditions, visibly for one that does not.
 - **Fourier** — periodic by construction; no modification.
+
+The *values* of an R3X border (from [`set_boundary_values!`](@ref) or a parent
+patch, see [Multi-Patch Grids](multipatch.md)) are data, like the right-hand
+side: `solve!` and `solve` use what the grid holds at that moment, so a child
+patch's problem can be built once and solved after every new border. The
+corrections derived from the border are recomputed only when it has changed.
+The same holds for R3X and R1T1X data on the j- and k-splines of `RR`, `RiRk` and
+`RRR` grids (the `ahat` of these splines, or [`set_wall_derivatives!`](@ref) on
+`RiRk`). An R3X border can be combined with a non-zero Chebyshev wall value or
+slope on `RZ`.
 
 For the full BC specification syntax see
 [Boundary Conditions](boundary_conditions.md).

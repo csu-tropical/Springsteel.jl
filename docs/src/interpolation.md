@@ -181,8 +181,10 @@ When source and target grids share the same `{G, I, J, K}` parameters
 (same geometry, same basis types), interpolation reuses the basis
 evaluation machinery directly — there are no coordinate transformations
 needed. The source's spectral coefficients are evaluated at the
-target's gridpoints via tensor-product B-spline / Fourier / Chebyshev
-basis matrices.
+target's gridpoints: direction by direction on the Cartesian grids, and
+through [`evaluate_unstructured`](@ref) on the Fourier-azimuth grids
+(`RL`, `RLZ`, `RLR`, `SL`, `SLZ`, `SLR`), whose rings have different
+lengths, and on `RiRk`. The border of a coupled source is honoured.
 
 ```@docs
 interpolate_to_grid
@@ -197,7 +199,7 @@ Out-of-bounds handling is controlled by `out_of_bounds`:
 | Value        | Behaviour                                 |
 |:-------------|:------------------------------------------|
 | `:nan`       | (default) fill OOB target points with NaN |
-| `:error`     | throw an `ArgumentError`                  |
+| `:error`     | throw a `DomainError`                     |
 | `<Number>`   | fill OOB points with the given constant   |
 
 Variable matching is by name — the intersection of source and target
@@ -233,24 +235,20 @@ Default coordinate mappings are provided for the common 3D cases:
 
 For 2D Cartesian ↔ spherical, 2D cylindrical ↔ spherical, and `RR` ↔
 `SL` there is no natural default — you must pass an explicit
-`coordinate_map` function that takes a matrix of target points
-`pts[:, dims]` and returns the corresponding source-frame points.
+`coordinate_map` function that takes the coordinates of one target point
+and returns that point's coordinates in the source frame.
 
 ```julia
 # RR → RL: Cartesian analysis to cylindrical hurricane grid centred
-#          at (x0, y0).
-rl_grid = interpolate_to_grid(rr_grid, rl_target;
-    coordinate_map = pts -> begin
-        r = pts[:, 1]; λ = pts[:, 2]
-        hcat(x0 .+ r .* cos.(λ), y0 .+ r .* sin.(λ))
-    end,
-)
+#          at (x0, y0). Fills rl_target.physical.
+interpolate_to_grid!(rr_grid, rl_target;
+    coordinate_map = (r, λ) -> (x0 + r * cos(λ), y0 + r * sin(λ)))
 ```
 
 If your source and target grid happen to have matching
 `{G, I, J, K}` parameters but you want to go through a coordinate
-mapping anyway (e.g., to shift the origin), pass the mapping explicitly
-and the framework will route through the unstructured path rather than
+mapping anyway (e.g., to shift the origin), pass the mapping explicitly,
+to `interpolate_to_grid` or `interpolate_to_grid!`, and the framework will route through the unstructured path rather than
 the fast tensor-product path.
 
 ## Unstructured point evaluation
@@ -283,12 +281,16 @@ evaluation (B-spline evaluation errors on out-of-domain inputs), and
 the returned values at those rows follow the `out_of_bounds` policy
 (`:nan` by default).
 
-Per-call caching of the γ-folded `ahat` stripes keeps repeated
-evaluations against the same spectral state allocation-free — `RL`
-interpolation allocations dropped from 25 MB to 494 kB between v0.2 and
-v1.0, and `RLZ` from 27 MB to 75 kB, via this cache. You don't need to
-manage it; it keys on `(objectid, variable)` and invalidates on the
-spectral column hash changing.
+The radial solves of the Fourier-azimuth grids (`RL`, `RLZ`, `RLR`, `SL`, `SLZ`,
+`SLR`) are cached per grid and variable, so evaluating an unchanged grid again
+does not repeat them (`RL` interpolation allocations dropped from 25 MB to
+494 kB between v0.2 and v1.0, and `RLZ` from 27 MB to 75 kB). You don't need to
+manage the cache: an entry keeps a copy of the spectral column and of the
+coupled border it was solved from, and is used only while both are unchanged,
+bit for bit. (Up to v1.5.0 only a hash of the spectral column was compared: a
+border changed after an evaluation, or some changes to a column of 8192
+coefficients or more, returned the old values.) An entry takes two to three
+times the memory of the variable's spectral column.
 
 ## Coordinate transforms
 
