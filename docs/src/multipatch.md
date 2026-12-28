@@ -319,8 +319,18 @@ each of its tiles; for an ordinary patch this composition is the identity.
     `apply_interface_payload!` registers must be reloaded for every wavenumber block. A
     transform that reuses one spline object across wavenumbers without reloading its
     `ahat` will silently carry the last-applied wavenumber's border on every mode. This
-    was fixed for `RL` and `RLR` in v1.1; it is the failure mode to suspect first if a
-    nested run diverges from its single-grid control while the single-tile case matches.
+    was fixed for `RL` and `RLR` in v1.1, and for `RLZ`, `SL`, `SLZ` and `SLR` in v1.5.1; it
+    is the failure mode to suspect first if a nested run diverges from its single-grid
+    control while the single-tile case matches.
+
+!!! note "Threads and the wavenumber registry"
+    Transforming one patch while other patches are being loaded, coupled or relocated in
+    other tasks is safe: a registry lookup takes no lock and never sees a half-written table.
+    `splineTransform!` and `gridTransform!` look their patch up once, at the start of the call:
+    a patch coupled for the first time, or cleared, during the call keeps the state it had then.
+    One patch belongs to one task at a time, though. Its border values and spline work arrays
+    are written in place, so do not apply a payload to, relocate or save a patch while another
+    task transforms that same patch.
 
 ### Relaxing a child's border: the free-fit payload
 
@@ -347,9 +357,7 @@ reproduces the free fit. The free fit uses every other parameter of the child's 
 other side's BC and border data); `free_sides = (:left, :right)` frees both sides of a child
 with two interfaces. On the tiled path, pass the patch's B-coefficients as `spectral` when
 `child.spectral` no longer holds them (the three-argument `splineTransform!` overwrites it
-with A-coefficients). The three-argument `RLZ` (and `SL`, `SLZ`, `SLR`) tile
-`splineTransform!` does not reload a child's per-wavenumber border data, for any payload;
-the `RL` and `RLR` ones do.
+with A-coefficients).
 
 ```@docs
 lerp_payload!

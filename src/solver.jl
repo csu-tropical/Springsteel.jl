@@ -191,6 +191,10 @@ prob = SpringsteelProblem(grid, (∂_x^2 + ∂_y^2) * u => :rhs_var)
 prob = SpringsteelProblem(grid; operator=L, rhs=f)
 ```
 
+The grid must be a tensor product: the Cartesian geometries (R, RR, RZ, RiRk, RRR, and the purely
+Fourier and Chebyshev ones). RL, RLZ, RLR, SL, SLZ and SLR grids, whose rings differ in length,
+are refused with an `ArgumentError`.
+
 See also: [`solve`](@ref), [`solve!`](@ref), [`SpringsteelSolution`](@ref),
 [`assemble_operator`](@ref)
 """
@@ -238,6 +242,7 @@ function SpringsteelProblem(grid::AbstractGrid;
     cost::Union{Function, Nothing} = nothing,
     parameters::Dict{String, Any} = Dict{String, Any}(),
     backend::AbstractSolverBackend = LocalLinearBackend())
+    _require_tensor_grid(grid)
 
     # For linear backends with both operator and rhs supplied, build a
     # workspace on construction so `solve` and `solve!` share the v1.0
@@ -276,8 +281,16 @@ grid, leaving the grid that was passed to `solve` untouched.
 
 # Fields
 - `grid`: narrowed solution grid — an independent copy that only holds the
-  solved variable(s). Can be passed directly to `gridTransform!`,
-  `evaluate_unstructured`, `write_grid`, etc.
+  solved variable(s), with the solution in `physical[:, :, 1]`, its spectral (B-)
+  coefficients in `spectral`, and the inhomogeneous spline data (R3X, R1T1X) of the
+  source grid. Can be passed directly to `gridTransform!` (which adds the
+  derivatives), `evaluate_unstructured`, `write_grid`, etc. `gridTransform!` gives the
+  solution back up to what the transforms cannot hold: a prescribed non-zero Chebyshev
+  wall value (they impose the homogeneous condition), content above the grid's truncation
+  (`b_kDim < kDim`, or wavenumbers above the largest carried), and on RZ the remainder in
+  the Chebyshev wall conditions, which the solver meets there in the least-squares sense
+  and the transforms exactly. An [`OptimizationBackend`](@ref) does not impose the grid's
+  boundary conditions, so its solution is changed where it violates them. `physical` is the solver's field in every case.
 - `var_idx`: slot of the primary solved variable in `grid.physical`
   (always `1` for single-field problems; for block systems, points at the
   first field — use `grid.physical[:, idx, 1]` with the block's own var dict
@@ -289,9 +302,10 @@ grid, leaving the grid that was passed to `solve` untouched.
 For backward compatibility and ergonomic access:
 
 - `sol.physical` → `@view grid.physical[:, var_idx, 1]`
-- `sol.coefficients` → `@view grid.spectral[:, var_idx]`
-
-These are views into the owned solution grid, so no data is duplicated.
+- `sol.coefficients` → the solution as unknowns of the operator: the (A-)coefficients `a`
+  with `assemble_operator(grid, terms, var) * a` the operator applied to it. They differ from
+  the B-coefficients in `grid.spectral`, in value and in order (the last direction is the
+  fastest here, the first one there).
 
 See also: [`solve`](@ref), [`SpringsteelProblem`](@ref)
 """
@@ -299,7 +313,11 @@ struct SpringsteelSolution{G <: AbstractGrid}
     grid::G
     var_idx::Int
     converged::Bool
+    a_coefficients::Matrix{Float64}      # one column per variable of `grid`
 end
+
+SpringsteelSolution(grid::AbstractGrid, var_idx::Int, converged::Bool) =
+    SpringsteelSolution(grid, var_idx, converged, grid.spectral)
 
 function Base.getproperty(sol::SpringsteelSolution, name::Symbol)
     if name === :physical
@@ -307,9 +325,8 @@ function Base.getproperty(sol::SpringsteelSolution, name::Symbol)
         vi = getfield(sol, :var_idx)
         return @view g.physical[:, vi, 1]
     elseif name === :coefficients
-        g = getfield(sol, :grid)
         vi = getfield(sol, :var_idx)
-        return @view g.spectral[:, vi]
+        return @view getfield(sol, :a_coefficients)[:, vi]
     else
         return getfield(sol, name)
     end
@@ -318,6 +335,50 @@ end
 function Base.propertynames(::SpringsteelSolution, private::Bool=false)
     return (:grid, :var_idx, :converged, :physical, :coefficients)
 end
+
+# The solution grid of `source`'s variables `names`, from their operator (A-)coefficients, one
+# column each. `sol_grid.physical` is the caller's to fill.
+function _solution(sol_grid::AbstractGrid, source::AbstractGrid, names::Vector{String},
+                   A::Matrix{Float64}, converged::Bool)
+    for (v, name) in enumerate(names)
+        _copy_spline_data!(sol_grid, v, source, source.params.vars[name])
+        sol_grid.spectral[:, v] .= _grid_spectral(sol_grid, v, A[:, v])
+    end
+    return SpringsteelSolution(sol_grid, 1, converged, A)
+end
+
+# The border and wall data the transforms add to variable `v`
+function _copy_spline_data!(dst::AbstractGrid, v::Int, src::AbstractGrid, w::Int)
+    for (to, from) in ((dst.ibasis, src.ibasis), (dst.jbasis, src.jbasis), (dst.kbasis, src.kbasis))
+        to isa SplineBasisArray || continue
+        for (a, b) in zip(selectdim(to.data, ndims(to.data), v), selectdim(from.data, ndims(from.data), w))
+            a.ahat .= b.ahat
+        end
+        isempty(from.wall_du) || (to.wall_du[:, v, :, :] .= view(from.wall_du, :, w, :, :))
+    end
+    return nothing
+end
+
+# Operator unknowns -> `grid.spectral` layout: the B-coefficients whose B -> A step gives `a` back,
+# direction by direction, and the first direction fastest.
+function _grid_spectral(grid::AbstractGrid, v::Int, a::Vector{Float64})
+    M = [_b_from_a(_get_basis_object(grid, d, v)) for (d, ba) in
+         ((:i, grid.ibasis), (:j, grid.jbasis), (:k, grid.kbasis)) if !(ba isa NoBasisArray)]
+    X = reshape(a, reverse(size.(M, 2))...)          # last direction first
+    N = length(M)
+    for (d, m) in enumerate(M)                       # direction d is always the last dimension left
+        sz = size(X)
+        X = reshape(X, :, sz[end]) * m'
+        X = reshape(permutedims(X), size(m, 1), sz[1:end-1]...)
+    end
+    return vec(permutedims(X, ntuple(d -> N + 1 - d, N)))
+end
+
+# Splines: `pq` is the full mass-plus-filter matrix, and the solve with the boundary conditions
+# undoes it for any `a` that satisfies them. The others are truncated.
+_b_from_a(sp::CubicBSpline.Spline1D) = Matrix(sp.pq)
+_b_from_a(col::Chebyshev.Chebyshev1D) = Matrix{Float64}(I, col.params.bDim, col.params.zDim)
+_b_from_a(ring::Fourier.Fourier1D) = Matrix{Float64}(I, ring.params.bDim, size(Fourier.dft_matrix(ring), 2))
 
 # ────────────────────────────────────────────────────────────────────────────
 # operator_matrix — extract 1D basis matrix for a given dimension
@@ -427,6 +488,18 @@ end
 # assemble_operator — Kronecker product assembly
 # ────────────────────────────────────────────────────────────────────────────
 
+# A Kronecker product needs the same j basis at every i. The rings of a Fourier-azimuth grid
+# differ in length, offset and wavenumbers from radius to radius; taking the first ring for all
+# of them gives a matrix for another, smaller grid (144 rows for the 756 points of a small RL).
+function _require_tensor_grid(grid::AbstractGrid)
+    grid.ibasis isa SplineBasisArray && grid.jbasis isa FourierBasisArray || return nothing
+    throw(ArgumentError(
+        "The solver does not support the $(grid.params.geometry) geometry: its rings have different " *
+        "numbers of points, and the operator is assembled as a tensor product of one basis per " *
+        "direction. An axisymmetric problem can be solved on an R, RZ or RiRk grid (with the 1/r " *
+        "terms as coefficients), another azimuthal wavenumber k on the same grid with its -k²/r² term."))
+end
+
 """
     assemble_operator(grid::AbstractGrid, terms::Vector{OperatorTerm}, var::String="") -> Matrix{Float64}
 
@@ -445,9 +518,14 @@ the sum of all terms.
 - `Matrix{Float64}`: Assembled operator of size `(N_phys, N_spec)` where
   `N_phys` and `N_spec` are the total physical and spectral dimensions
 
+# Throws
+- `ArgumentError` on RL, RLZ, RLR, SL, SLZ and SLR grids, whose rings differ from radius to
+  radius: their operator is not a Kronecker product
+
 See also: [`OperatorTerm`](@ref), [`operator_matrix`](@ref), [`assemble_from_equation`](@ref)
 """
 function assemble_operator(grid::AbstractGrid, terms::Vector{OperatorTerm}, var::String="")
+    _require_tensor_grid(grid)
     # Determine which dimensions are active
     i_active = !(grid.ibasis isa NoBasisArray)
     j_active = !(grid.jbasis isa NoBasisArray)
@@ -778,92 +856,240 @@ function _build_gammaBC_total(grid::AbstractGrid, var_idx::Int)
     end
 end
 
-# Build the total ahat vector for R3X inhomogeneous boundary conditions.
-# For 1D grids: reads ahat directly from the representative Spline1D.
-# For multi-D grids: assembles ahat_total by reading per-mode ahat vectors from
-# the ibasis array, since each secondary-dimension mode has its own i-spline
-# with potentially different ahat values (boundary data varies across modes).
-# Returns nothing if no R3X BCs are present on any spline dimension.
-function _build_ahat_total(grid::AbstractGrid, var_idx::Int)
-    i_active = !(grid.ibasis isa NoBasisArray)
-    j_active = !(grid.jbasis isa NoBasisArray)
-    k_active = !(grid.kbasis isa NoBasisArray)
-
-    # Check if any spline dimension has R3X
-    has_r3x = false
-    if i_active
-        obj = _get_basis_object(grid, :i, var_idx)
-        if obj isa CubicBSpline.Spline1D && CubicBSpline._has_ahat(obj)
-            has_r3x = true
-        end
-    end
-
-    if !has_r3x
-        return nothing
-    end
-
-    # 1D case: just the single spline's ahat
-    if !j_active && !k_active
-        return copy(_get_basis_object(grid, :i, var_idx).ahat)
-    end
-
-    # Multi-D: assemble from per-mode i-splines
-    # ibasis.data layout: [secondary_modes..., var_idx]
-    idata = grid.ibasis.data
-    b_iDim = _get_basis_object(grid, :i, var_idx).params.bDim
-
-    if j_active && !k_active
-        # 2D: RR or RL — ibasis.data[j_mode, var]
-        n_modes = size(idata, 1)
-        n_j = size(_basis_matrix(_get_basis_object(grid, :j, var_idx), 0), 2)
-        ahat_total = zeros(b_iDim * n_j)
-        for i in 1:b_iDim
-            for j in 1:n_modes
-                ahat_total[(i-1)*n_j + j] = idata[j, var_idx].ahat[i]
-            end
-        end
-        return ahat_total
-    end
-
-    if !j_active && k_active
-        # 2D: RZ — ibasis.data[k_mode, var]
-        n_modes = size(idata, 1)
-        n_k = size(_basis_matrix(_get_basis_object(grid, :k, var_idx), 0), 2)
-        ahat_total = zeros(b_iDim * n_k)
-        for i in 1:b_iDim
-            for k in 1:n_modes
-                ahat_total[(i-1)*n_k + k] = idata[k, var_idx].ahat[i]
-            end
-        end
-        return ahat_total
-    end
-
-    # 3D case: ibasis.data[j_mode, k_mode, var]
-    n_j_modes = size(idata, 1)
-    n_k_modes = size(idata, 2)
-    n_j = size(_basis_matrix(_get_basis_object(grid, :j, var_idx), 0), 2)
-    n_k = size(_basis_matrix(_get_basis_object(grid, :k, var_idx), 0), 2)
-    ahat_total = zeros(b_iDim * n_j * n_k)
-    for i in 1:b_iDim
-        for j in 1:n_j_modes
-            for k in 1:n_k_modes
-                ahat_total[(i-1)*n_j*n_k + (j-1)*n_k + k] = idata[j, k, var_idx].ahat[i]
-            end
-        end
-    end
-    return ahat_total
+# The border data of variable `var_idx` as the grid holds it: `ahat` of the i-spline of every
+# secondary mode, one column per mode (j fastest). `nothing` when the i-condition is
+# homogeneous. `_border_changed` is asked on every solve and does not allocate.
+function _solver_border(grid::AbstractGrid, var_idx::Int)
+    grid.ibasis isa NoBasisArray && return nothing
+    obj = _get_basis_object(grid, :i, var_idx)
+    obj isa CubicBSpline.Spline1D && CubicBSpline._has_ahat(obj) || return nothing
+    splines = _mode_splines(grid.ibasis.data, var_idx)
+    border = Matrix{Float64}(undef, length(obj.ahat), length(splines))
+    return _copy_solver_border!(border, splines)
 end
 
+_mode_splines(data::Array, v::Int) = selectdim(data, ndims(data), v)
+
+function _copy_solver_border!(border::Matrix{Float64}, splines)
+    for (m, sp) in enumerate(splines)
+        copyto!(view(border, :, m), sp.ahat)
+    end
+    return border
+end
+
+_border_changed(border::Matrix{Float64}, grid::AbstractGrid, var_idx::Int) =
+    _border_differs(border, grid.ibasis.data, var_idx)
+
+function _border_differs(border::Matrix{Float64}, data::Array, v::Int)
+    n = size(border, 1)
+    first = (v - 1) * size(border, 2)       # the variable is the last index of `data`
+    for m in 1:size(border, 2)
+        ahat = data[first + m].ahat
+        @inbounds for i in 1:n
+            border[i, m] === ahat[i] || return true
+        end
+    end
+    return false
+end
+
+# ── Inhomogeneous data of the secondary spline directions ───────────────────────────────────
+#
+# R3X or R1T1X on j or k (RR, RiRk, RRR). The j-splines of RR and RRR and the k-splines of RRR
+# carry their own `ahat`: one spline per i-gridpoint and k-mode, or per i- and j-gridpoint. The one
+# k-spline of a RiRk variable serves every column; its R1T1X slopes are in `wall_du`.
+
+# A copy of these coefficients, one column per spline (RiRk: per i-gridpoint), in memory order.
+struct _SolverWalls
+    j::Union{Nothing, Matrix{Float64}}
+    k::Union{Nothing, Matrix{Float64}}
+end
+
+_walls_zero(w::_SolverWalls) = (w.j === nothing || all(iszero, w.j)) && (w.k === nothing || all(iszero, w.k))
+
+_wall_spline(data::Vector, v::Int) = data[v]
+_wall_spline(data::Array, v::Int) = first(_mode_splines(data, v))
+
+_wall_copy(::Any, ::AbstractGrid, ::Int) = nothing
+function _wall_copy(ba::SplineBasisArray, grid::AbstractGrid, v::Int)
+    sp = _wall_spline(ba.data, v)
+    CubicBSpline._has_ahat(sp) || return nothing
+    ncol = ndims(ba.data) == 1 ? grid.params.iDim : length(_mode_splines(ba.data, v))
+    return _copy_walls!(Matrix{Float64}(undef, length(sp.ahat), ncol), ba, grid, v)
+end
+
+# `nothing` when neither direction has such a condition
+function _solver_walls(grid::AbstractGrid, v::Int)
+    j, k = _wall_copy(grid.jbasis, grid, v), _wall_copy(grid.kbasis, grid, v)
+    return j === nothing && k === nothing ? nothing : _SolverWalls(j, k)
+end
+
+# Coefficient `i` of column `r` on the shared k-spline of a RiRk grid, as `gridTransform` installs
+# it (`set_ahat_neumann!`); `sL`, `sR` are the border functions' slopes, zero on a side that is not
+# R1T1X.
+@inline function _column_ahat(sp::CubicBSpline.Spline1D, wall_du::Array{Float64,4}, sL, sR, i, r, v)
+    i == 1 && sL != 0 && return wall_du[r, v, 1, 1] / sL
+    i == length(sp.ahat) && sR != 0 && return wall_du[r, v, 2, 1] / sR
+    return sp.ahat[i]
+end
+
+function _wall_slopes(grid::AbstractGrid, sp::CubicBSpline.Spline1D, v::Int)
+    xL, xR = _rirk_wall_flags(grid, v)
+    p = sp.params
+    return xL ? CubicBSpline.basis(p, -1, p.xmin, 1) : 0.0,
+           xR ? CubicBSpline.basis(p, p.num_cells + 1, p.xmax, 1) : 0.0
+end
+
+function _copy_walls!(M::Matrix{Float64}, ba::SplineBasisArray, grid::AbstractGrid, v::Int)
+    ndims(ba.data) == 1 || return _copy_solver_border!(M, _mode_splines(ba.data, v))
+    sp = ba.data[v]
+    sL, sR = _wall_slopes(grid, sp, v)
+    for r in axes(M, 2), i in axes(M, 1)
+        M[i, r] = _column_ahat(sp, ba.wall_du, sL, sR, i, r, v)
+    end
+    return M
+end
+
+# Asked on every solve, like `_border_changed`; does not allocate.
+_wall_differs(::Nothing, ::Any, ::AbstractGrid, ::Int) = false
+function _wall_differs(M::Matrix{Float64}, ba::SplineBasisArray, grid::AbstractGrid, v::Int)
+    ndims(ba.data) == 1 || return _border_differs(M, ba.data, v)
+    sp = ba.data[v]
+    sL, sR = _wall_slopes(grid, sp, v)
+    for r in axes(M, 2), i in axes(M, 1)
+        M[i, r] === _column_ahat(sp, ba.wall_du, sL, sR, i, r, v) || return true
+    end
+    return false
+end
+
+# The affine part of the whole transform as operator unknowns: `border` in x (or `nothing`) and
+# the data of the j and k splines. Direction by direction, as `gridTransform` does it: in j, then
+# in k, each line's B -> A solve with that line's data. The lines of the transform sit at the i
+# (and j) GRIDPOINTS, the unknowns are i (and j) COEFFICIENTS: the data is taken from one to the
+# other by the least-squares spline through the gridpoints (no filter, no boundary condition).
+function _background_with_walls(grid::AbstractGrid, v::Int, border::Union{Nothing, Matrix{Float64}},
+                                walls::_SolverWalls)
+    j_active, k_active = !(grid.jbasis isa NoBasisArray), !(grid.kbasis isa NoBasisArray)
+    Vi = _basis_matrix(_get_basis_object(grid, :i, v), 0)
+    npi, ni = size(Vi)
+    jsp = j_active ? _get_basis_object(grid, :j, v) : nothing
+    ksp = k_active ? _get_basis_object(grid, :k, v) : nothing
+    Vj = j_active ? _basis_matrix(jsp, 0) : ones(1, 1)
+    npj, nj = size(Vj)
+    nk = k_active ? length(ksp.ahat) : 1
+    fit(V, A) = reshape(V \ reshape(A, size(A, 1), :), size(V, 2), size(A, 2), size(A, 3))
+
+    X = border === nothing ? zeros(ni, nj, nk) : reshape(copy(border), ni, nj, nk)
+    if j_active
+        H = walls.j === nothing ? zeros(ni, nj, nk) :
+            fit(Vi, permutedims(reshape(walls.j, nj, npi, nk), (2, 1, 3)))
+        for k in 1:nk, i in 1:ni
+            X[i, :, k] = _affine_a_coeffs(jsp, X[i, :, k], H[i, :, k])
+        end
+    end
+    if k_active
+        H = zeros(ni, nj, nk)
+        if walls.k !== nothing
+            H = fit(Vi, permutedims(reshape(walls.k, nk, npi, npj), (2, 3, 1)))
+            j_active && (H = permutedims(fit(Vj, permutedims(H, (2, 1, 3))), (2, 1, 3)))
+        end
+        for j in 1:nj, i in 1:ni
+            X[i, j, :] = _affine_a_coeffs(ksp, X[i, j, :], H[i, j, :])
+        end
+    end
+    return vec(permutedims(X, (3, 2, 1)))       # kron(M_i, M_j, M_k): the last direction fastest
+end
+
+# `SAtransform` with the inhomogeneous coefficients given, not read from the spline
+_affine_a_coeffs(sp::CubicBSpline.Spline1D, b::Vector{Float64}, ahat::Vector{Float64}) =
+    sp.gammaBC' * (sp.pqFactor \ (sp.gammaBC * (b .- sp.pq * ahat))) .+ ahat
+
+"""
+    _build_ahat_total(grid, var_idx[, border, walls]) -> Union{Vector{Float64}, Nothing}
+
+The inhomogeneous data of the splines (R3X, R1T1X) as a vector of the operator's unknowns, or
+`nothing` without such a condition: `border` on the i-dimension, `walls` on j and k.
+
+The operator matrices act on A-coefficients in every direction. The i-spline of a secondary
+mode carries that mode's border as its own A-coefficients, but the MODES are B-coefficients of
+the secondary directions (`spectralTransform!` stores them, `gridTransform!` applies their
+SA / CA step after the i-evaluation). So each border row is taken through the secondary
+directions' B -> A step here, with their homogeneous conditions and filter.
+"""
+function _build_ahat_total(grid::AbstractGrid, var_idx::Int,
+                           border::Union{Nothing, Matrix{Float64}} = _solver_border(grid, var_idx),
+                           walls::Union{Nothing, _SolverWalls} = _solver_walls(grid, var_idx))
+    border === nothing && walls === nothing && return nothing
+    walls === nothing || _walls_zero(walls) || return _background_with_walls(grid, var_idx, border, walls)
+    border === nothing &&
+        return zeros(prod(size(_basis_matrix(_get_basis_object(grid, d, var_idx), 0), 2)
+                          for (d, ba) in ((:i, grid.ibasis), (:j, grid.jbasis), (:k, grid.kbasis))
+                          if !(ba isa NoBasisArray)))
+    j_active = !(grid.jbasis isa NoBasisArray)
+    k_active = !(grid.kbasis isa NoBasisArray)
+    j_active || k_active || return border[:, 1]
+
+    objs = [_get_basis_object(grid, d, var_idx) for (on, d) in ((j_active, :j), (k_active, :k)) if on]
+    dims = [size(_basis_matrix(o, 0), 2) for o in objs]      # columns of the operator matrices
+    nsec = prod(dims)
+    total = zeros(size(border, 1) * nsec)
+    # `border[i, :]` is (j modes) x (k modes) on a 3-D grid
+    nj = length(objs) == 2 ? size(grid.ibasis.data, 1) : size(border, 2)
+    for i in 1:size(border, 1)
+        row = view(border, i, :)
+        all(iszero, row) && continue
+        # unknowns are ordered with the last direction fastest: kron(M_i, M_j, M_k)
+        block = view(total, (i-1)*nsec+1:i*nsec)
+        if length(objs) == 1
+            block .= _secondary_a_coeffs(objs[1], collect(row), dims[1])
+        else
+            modes = reshape(collect(row), nj, :)
+            half = reduce(hcat, [_secondary_a_coeffs(objs[1], modes[:, k], dims[1]) for k in 1:size(modes, 2)])
+            for j in 1:dims[1]
+                block[(j-1)*dims[2]+1:j*dims[2]] .= _secondary_a_coeffs(objs[2], half[j, :], dims[2])
+            end
+        end
+    end
+    return total
+end
+
+# B -> A of one secondary direction without inhomogeneous data of its own (with it:
+# `_background_with_walls`), and without touching the grid's work arrays.
+_secondary_a_coeffs(sp::CubicBSpline.Spline1D, b::Vector{Float64}, ::Int) =
+    sp.gammaBC' * (sp.pqFactor \ (sp.gammaBC * b))
+# The CA projection knows the homogeneous wall conditions only. With a prescribed value it acts on
+# the difference from a profile `w` that has this value (or slope) at the walls. Every border row
+# has the same one: it does not depend on x, and the i-basis sums to one.
+function _secondary_a_coeffs(col::Chebyshev.Chebyshev1D, b::Vector{Float64}, n::Int)
+    rows, vals = _chebyshev_bc_info(col)
+    all(iszero, vals) && return Chebyshev.CAtransform(col, b)
+    bcs = [rows[i] == 1 ? col.params.BCB : col.params.BCT for i in eachindex(rows)]
+    C = reduce(vcat, [_basis_matrix(col, haskey(bcs[i], "α0") ? 0 : 1)[rows[i]:rows[i], :]
+                      for i in eachindex(rows)])
+    w = C \ vals
+    return w .+ Chebyshev.CAtransform(col, [b; zeros(n - length(b))] .- w)
+end
+# Fourier modes are both.
+_secondary_a_coeffs(::Any, b::Vector{Float64}, n::Int) =
+    [b; zeros(max(0, n - length(b)))][1:n]
+
 # Apply all boundary conditions for solve().
-# Returns (L_bc, f_bc, gammaBC_total_transpose) where gammaBC_total_transpose
-# maps reduced → full spectral space (or nothing if no spline folding).
+# Returns (L_bc, f_bc, gammaBC_total_transpose, rows) where gammaBC_total_transpose
+# maps reduced → full spectral space (or nothing if no spline folding), and `rows` are the
+# rows that hold a wall condition instead of the operator.
 function _apply_all_bcs(grid::AbstractGrid, L::Matrix{Float64}, f::Vector{Float64}, var_idx::Int, var::String="")
     # Step 1: Build total gammaBC and fold spline BCs
     gammaBC_T = _build_gammaBC_total(grid, var_idx)
     if gammaBC_T !== nothing
         L = L * gammaBC_T
     end
+    rows = _impose_wall_rows!(grid, L, f, gammaBC_T, var_idx, var)
+    return L, f, gammaBC_T, rows
+end
 
+# Steps 2-4: put the Chebyshev wall conditions into `L` (columns folded with `gammaBC_T`, or the
+# full spectral space with `nothing`) and `f`. Returns the rows it replaced, ascending.
+function _impose_wall_rows!(grid::AbstractGrid, L::Matrix{Float64}, f::Vector{Float64},
+                            gammaBC_T::Union{Nothing, Matrix{Float64}}, var_idx::Int, var::String)
     # Step 2: Build the full evaluation matrix (after gammaBC folding) for BC rows.
     # For Dirichlet BCs, boundary rows of L are replaced with the corresponding
     # rows of the evaluation matrix (so the constraint becomes: u(boundary) = bc_val).
@@ -904,6 +1130,7 @@ function _apply_all_bcs(grid::AbstractGrid, L::Matrix{Float64}, f::Vector{Float6
     end
 
     ndim = length(active_dims)
+    wall_rows = Int[]
 
     # Step 4: For each Chebyshev dimension with BCs, find boundary rows and
     # replace them with evaluation matrix rows + set RHS to BC value.
@@ -930,11 +1157,22 @@ function _apply_all_bcs(grid::AbstractGrid, L::Matrix{Float64}, f::Vector{Float6
 
             # Find all global rows corresponding to this local boundary
             _replace_boundary_rows!(L, f, M_eval, is_neumann ? M_deriv : M_eval,
-                                     didx, local_row, bc_val, phys_dims, is_neumann)
+                                     didx, local_row, bc_val, phys_dims, is_neumann, wall_rows)
         end
     end
+    return unique!(sort!(wall_rows))      # a corner of two Chebyshev directions comes twice
+end
 
-    return L, f, gammaBC_T
+# The wall conditions `rows` on the FULL spectral space, or `nothing` when they all prescribe zero:
+# the border satisfies those by itself (`_secondary_a_coeffs`).
+function _border_wall_rows(grid::AbstractGrid, var_idx::Int, var::String, rows::Vector{Int}, n::Int)
+    any(zip((grid.ibasis, grid.jbasis, grid.kbasis), (:i, :j, :k))) do (ba, dim)
+        ba isa ChebyshevBasisArray &&
+            any(!iszero, _chebyshev_bc_info(_get_basis_object(grid, dim, var_idx))[2])
+    end || return nothing
+    L = zeros(size(assemble_operator(grid, [OperatorTerm(0, 0, 0, nothing)], var)))
+    _impose_wall_rows!(grid, L, zeros(n), nothing, var_idx, var)
+    return L[rows, :]
 end
 
 # Build a derivative evaluation matrix for a specific dimension in the Kronecker product.
@@ -962,11 +1200,12 @@ function _build_single_dim_deriv_matrix(grid::AbstractGrid, active_dims::Vector{
     end
 end
 
-# Replace all global rows that correspond to a local boundary in a specific dimension.
+# Replace all global rows that correspond to a local boundary in a specific dimension, and
+# append them to `rows`.
 function _replace_boundary_rows!(L::Matrix{Float64}, f::Vector{Float64},
                                   M_eval::Matrix{Float64}, M_bc::Matrix{Float64},
                                   bc_dim::Int, local_row::Int, bc_val::Float64,
-                                  phys_dims::Vector{Int}, is_neumann::Bool)
+                                  phys_dims::Vector{Int}, is_neumann::Bool, rows::Vector{Int})
     ndim = length(phys_dims)
 
     # Iterate over all combinations of indices in non-BC dimensions
@@ -989,6 +1228,7 @@ function _replace_boundary_rows!(L::Matrix{Float64}, f::Vector{Float64},
             L[global_row, :] .= M_eval[global_row, :]
         end
         f[global_row] = bc_val
+        push!(rows, global_row)
     end
 end
 

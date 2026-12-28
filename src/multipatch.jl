@@ -1032,7 +1032,8 @@ end
 # has a registry entry): the slot then keeps the OTHER side's trio. Without
 # the load, the second side's apply copied the first side's trio of the LAST
 # slot into every slot. On a grid's first apply (no entry yet) the spline is
-# used as is, so a single-side registry is built exactly as before.
+# used as is, so a single-side registry is built exactly as before: `M` (what is
+# loaded from) stays `nothing` for that call, `W` is the matrix written to.
 
 function _apply_payload_per_mode!(meta::PatchInterfaceMetadata,
                                   secondary::SpringsteelGrid,
@@ -1057,10 +1058,11 @@ function _apply_payload_reused_2d!(meta::PatchInterfaceMetadata,
     n_slots_reg = meta.n_slots                 # 2 + 2*kDim_s
     @inbounds for v in 1:nvars
         M = _wavenumber_ahat_matrix(secondary, v)
+        W = M === nothing ? _add_wavenumber_ahat!(secondary, v, secondary.params.b_iDim, n_slots_reg) : M
         sec_spline_k0 = secondary.ibasis.data[1, v]
         _load_slot_ahat!(sec_spline_k0, M, 0)
         _write_interface_ahat!(sec_spline_k0, view(payload.border, :, 1, v), side)
-        _set_wavenumber_ahat!(secondary, v, 0, sec_spline_k0.ahat, n_slots_reg)
+        _store_slot_ahat!(W, 0, sec_spline_k0)
 
         for k in 1:kDim_couple
             p = k * 2
@@ -1069,15 +1071,13 @@ function _apply_payload_reused_2d!(meta::PatchInterfaceMetadata,
             _load_slot_ahat!(sec_spline_real, M, p)
             _write_interface_ahat!(sec_spline_real,
                                    view(payload.border, :, p + 1, v), side)
-            _set_wavenumber_ahat!(secondary, v, p,
-                                  sec_spline_real.ahat, n_slots_reg)
+            _store_slot_ahat!(W, p, sec_spline_real)
 
             sec_spline_imag = secondary.ibasis.data[3, v]
             _load_slot_ahat!(sec_spline_imag, M, p + 1)
             _write_interface_ahat!(sec_spline_imag,
                                    view(payload.border, :, p + 2, v), side)
-            _set_wavenumber_ahat!(secondary, v, p + 1,
-                                  sec_spline_imag.ahat, n_slots_reg)
+            _store_slot_ahat!(W, p + 1, sec_spline_imag)
         end
     end
     return nothing
@@ -1095,6 +1095,7 @@ function _apply_payload_reused_3d!(meta::PatchInterfaceMetadata,
     n_slots_reg = meta.n_slots                 # b_kDim * slots_per_z
     @inbounds for v in 1:nvars
         M = _wavenumber_ahat_matrix(secondary, v)
+        W = M === nothing ? _add_wavenumber_ahat!(secondary, v, secondary.params.b_iDim, n_slots_reg) : M
         for z_b in 1:b_kDim
             z_slot_base = (z_b - 1) * slots_per_z
 
@@ -1102,8 +1103,7 @@ function _apply_payload_reused_3d!(meta::PatchInterfaceMetadata,
             _load_slot_ahat!(sec_spline_k0, M, z_slot_base)
             _write_interface_ahat!(sec_spline_k0,
                                    view(payload.border, :, z_slot_base + 1, v), side)
-            _set_wavenumber_ahat!(secondary, v, z_slot_base + 0,
-                                  sec_spline_k0.ahat, n_slots_reg)
+            _store_slot_ahat!(W, z_slot_base + 0, sec_spline_k0)
 
             for k in 1:kDim_couple
                 p = (k - 1) * 2
@@ -1113,16 +1113,14 @@ function _apply_payload_reused_3d!(meta::PatchInterfaceMetadata,
                 _load_slot_ahat!(sec_spline_real, M, slot_real)
                 _write_interface_ahat!(sec_spline_real,
                                        view(payload.border, :, slot_real + 1, v), side)
-                _set_wavenumber_ahat!(secondary, v, slot_real,
-                                      sec_spline_real.ahat, n_slots_reg)
+                _store_slot_ahat!(W, slot_real, sec_spline_real)
 
                 slot_imag = slot_real + 1
                 sec_spline_imag = secondary.ibasis.data[3, v]
                 _load_slot_ahat!(sec_spline_imag, M, slot_imag)
                 _write_interface_ahat!(sec_spline_imag,
                                        view(payload.border, :, slot_imag + 1, v), side)
-                _set_wavenumber_ahat!(secondary, v, slot_imag,
-                                      sec_spline_imag.ahat, n_slots_reg)
+                _store_slot_ahat!(W, slot_imag, sec_spline_imag)
             end
         end
     end

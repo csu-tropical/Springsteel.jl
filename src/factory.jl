@@ -983,12 +983,14 @@ function _fill_fourier_rings_sph!(rings_arr, gp::SpringsteelGridParameters, mish
                                   var_kmax::Int, idx2::Int)
     iDim   = gp.iDim
     max_ri = iDim + gp.patchOffsetL
+    # The azimuthal offset counts the rings of the PATCH: a tile's first ring is not ring 1
+    first  = (gp.spectralIndexL - 1) * gp.mubar
     for r in 1:iDim
         theta = mishpts[r]
         lpoints, kmax_ring = _sph_ring_dims(theta, max_ri)
         if var_kmax >= 0; kmax_ring = min(var_kmax, kmax_ring); end
         dl     = 2π / lpoints
-        offset = 0.5 * dl * r
+        offset = 0.5 * dl * (r + first)
         fp = FourierParameters(
             ymin  = offset,
             yDim  = lpoints,

@@ -58,6 +58,7 @@ function relocate_grid!(mg::SpringsteelMultiGrid,
             _relocate_patch_with_outer!(patch, snapped_center, outer_grid;
                                         boundary=boundary, out_of_bounds=out_of_bounds,
                                         taper_width=taper_width)
+            _update_grid_center!(patch, snapped_center)
         else
             relocate_grid!(patch, snapped_center;
                            boundary=boundary, out_of_bounds=out_of_bounds,

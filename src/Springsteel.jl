@@ -268,7 +268,7 @@ export Itransform, Itransform!, Ixtransform, Ixxtransform, IInttransform
 export SplineParameters, Spline1D
 export createGrid, getGridpoints, calcTileSizes
 export read_physical_grid, write_grid, check_grid_dims
-export save_grid, load_grid, write_netcdf, read_netcdf
+export save_grid, load_grid, grid_border_status, write_netcdf, read_netcdf
 export calcPatchMap, calcHaloMap, allocateSplineBuffer, num_columns
 export calcPatchMap_multidim, calcHaloMap_multidim
 export sumSpectralTile!, setSpectralTile!, getBorderSpectral, sumSharedSpectral
@@ -493,7 +493,9 @@ resolutions each apply the cap to their own global ring index.
 ## Tiling (distributed computing)
 - `spectralIndexL::Int64 = 1`: Left spectral index for tile
 - `spectralIndexR::Int64`: Right spectral index (*auto*)
-- `patchOffsetL::Int64`: Left patch offset in gridpoints (*auto*)
+- `patchOffsetL::Int64`: Left patch offset in gridpoints (*auto*). On the spherical grids (SL,
+  SLZ, SLR) it is not a position: `iDim + patchOffsetL` is the number of latitudes the ring sizes
+  and wavenumbers are scaled by, so the tiles of a patch all have the patch's value of the sum
 - `patchOffsetR::Int64`: Right patch offset (*auto*)
 - `tile_num::Int64 = 0`: Tile number identifier
 

@@ -923,7 +923,7 @@ end
 
 """
     interpolate_to_grid(source::SpringsteelGrid, target::SpringsteelGrid;
-        vars=nothing, out_of_bounds=:nan) -> Matrix{Float64}
+        vars=nothing, out_of_bounds=:nan, coordinate_map=nothing) -> Matrix{Float64}
 
 Evaluate the source grid's spectral representation at the target grid's
 physical points. Both grids must have the same geometry and basis types.
@@ -937,6 +937,9 @@ The source grid must have valid spectral coefficients — call
 - `vars`: Variable names to interpolate (default: all common variables)
 - `out_of_bounds`: How to handle target points outside the source domain.
   `:nan` (default), `:error`, or a numeric fill value.
+- `coordinate_map`: optional function `(target_coords...) -> (source_coords...)`, called
+  with the coordinates of one target point (a moved origin, a rotation). The source is then
+  evaluated at the mapped points.
 
 # Returns
 `Matrix{Float64}` of size `(target_phys_dim, n_target_vars)` with interpolated
@@ -990,7 +993,14 @@ function interpolate_to_grid(source::SpringsteelGrid{G,I,J,K},
     if i_active && !j_active && !k_active
         _interpolate_1d!(result, source, target, matched, out_of_bounds)
     elseif i_active && j_active && !k_active
-        _interpolate_2d_ij!(result, source, target, matched, out_of_bounds)
+        # `_interpolate_2d_ij!` assumes the tensor layout of RR: one i-spline per j-mode and
+        # one j-axis for every i. RL and SL have three shared radial splines (each
+        # wavenumber's border in the registry) and rings of different length.
+        if source.jbasis isa FourierBasisArray
+            _interpolate_via_unstructured!(result, source, target, matched, out_of_bounds)
+        else
+            _interpolate_2d_ij!(result, source, target, matched, out_of_bounds)
+        end
     elseif i_active && !j_active && k_active
         # `_interpolate_2d_ik!` is the RZ (Chebyshev k) tensor path. A spline k (RiRk) goes
         # through `evaluate_unstructured`, which carries the RiRk transform's positivity
@@ -1040,7 +1050,7 @@ end
 
 """
     interpolate_to_grid!(source::SpringsteelGrid, target::SpringsteelGrid;
-        vars=nothing, out_of_bounds=:nan) -> SpringsteelGrid
+        vars=nothing, out_of_bounds=:nan, coordinate_map=nothing) -> SpringsteelGrid
 
 Like [`interpolate_to_grid`](@ref), but writes the interpolated values directly
 into `target.physical[:, :, 1]`. Derivative slots for interpolated variables are
@@ -1051,9 +1061,11 @@ Returns the modified `target` grid.
 """
 function interpolate_to_grid!(source::SpringsteelGrid{G,I,J,K},
                               target::SpringsteelGrid{G,I,J,K};
-                              vars=nothing, out_of_bounds=:nan) where {G,I,J,K}
+                              vars=nothing, out_of_bounds=:nan,
+                              coordinate_map=nothing) where {G,I,J,K}
 
-    result = interpolate_to_grid(source, target; vars=vars, out_of_bounds=out_of_bounds)
+    result = interpolate_to_grid(source, target; vars=vars, out_of_bounds=out_of_bounds,
+                                 coordinate_map=coordinate_map)
 
     # Copy interpolated values into target physical array
     matched = _match_vars(source.params.vars, target.params.vars, vars)
@@ -1139,8 +1151,10 @@ function _interpolate_2d_ij!(result::Matrix{Float64},
 
     # Bounds checking for spline dimensions
     i_mask = _check_bounds_1d(sgp.iMin, sgp.iMax, t_i_pts)
+    clamp!(t_i_pts, sgp.iMin, sgp.iMax)      # masked points: evaluable, then overwritten
     j_is_spline = source.jbasis isa SplineBasisArray
     j_mask = j_is_spline ? _check_bounds_1d(sgp.jMin, sgp.jMax, t_j_pts) : trues(n_j)
+    j_is_spline && clamp!(t_j_pts, sgp.jMin, sgp.jMax)
 
     for (sname, tname) in matched
         sv = sgp.vars[sname]
@@ -1193,7 +1207,9 @@ function _interpolate_2d_ik!(result::Matrix{Float64},
     n_k = length(t_k_pts)
 
     i_mask = _check_bounds_1d(sgp.iMin, sgp.iMax, t_i_pts)
+    clamp!(t_i_pts, sgp.iMin, sgp.iMax)      # masked points: evaluable, then overwritten
     k_mask = _check_bounds_1d(sgp.kMin, sgp.kMax, t_k_pts)
+    clamp!(t_k_pts, sgp.kMin, sgp.kMax)
 
     for (sname, tname) in matched
         sv = sgp.vars[sname]
@@ -1255,10 +1271,13 @@ function _interpolate_3d!(result::Matrix{Float64},
     n_k = length(t_k_pts)
 
     i_mask = _check_bounds_1d(sgp.iMin, sgp.iMax, t_i_pts)
+    clamp!(t_i_pts, sgp.iMin, sgp.iMax)      # masked points: evaluable, then overwritten
     j_is_spline = source.jbasis isa SplineBasisArray
     j_mask = j_is_spline ? _check_bounds_1d(sgp.jMin, sgp.jMax, t_j_pts) : trues(n_j)
+    j_is_spline && clamp!(t_j_pts, sgp.jMin, sgp.jMax)
     k_is_spline = source.kbasis isa SplineBasisArray
     k_mask = k_is_spline ? _check_bounds_1d(sgp.kMin, sgp.kMax, t_k_pts) : trues(n_k)
+    k_is_spline && clamp!(t_k_pts, sgp.kMin, sgp.kMax)
 
     for (sname, tname) in matched
         sv = sgp.vars[sname]
@@ -1269,7 +1288,10 @@ function _interpolate_3d!(result::Matrix{Float64},
         for jk in 1:(b_jDim * b_kDim)
             r1 = (jk - 1) * b_iDim + 1
             r2 = r1 + b_iDim - 1
-            sp = _get_ibasis_3d(source, jk, sv)
+            # `jk` counts spectral blocks, j fastest; `_get_ibasis_3d` counts k fastest. Each
+            # mode's i-spline carries that mode's own border.
+            kz, jl = divrem(jk - 1, b_jDim)
+            sp = _get_ibasis_3d(source, jl * b_kDim + kz + 1, sv)
             sp.b .= view(source.spectral, r1:r2, sv)
             SAtransform!(sp)
             SItransform(sp, t_i_pts, view(ibuf, :, jk))
@@ -1720,6 +1742,9 @@ end
 # ── Point mapping helper ──────────────────────────────────────────────────
 
 """Apply inverse coordinate mapping to each row of target_pts."""
+# The points of a 1-D grid are a vector
+_map_points(inv_map, target_pts::AbstractVector{Float64}) = _map_points(inv_map, reshape(target_pts, :, 1))
+
 function _map_points(inv_map, target_pts::AbstractMatrix{Float64})
     npts = size(target_pts, 1)
     ndims = size(target_pts, 2)
@@ -1949,48 +1974,105 @@ function _eval_unstructured_3d_ijk(source::SpringsteelGrid, pts::AbstractMatrix{
     return result
 end
 
-# ── Cached ahat (γ-folded coefficients) for RL/RLZ unstructured eval ────────
-# Avoids repeating the SAtransform! (γ-fold + banded solve) on every
-# evaluate_unstructured call when the source spectral data is unchanged.
-# The cache stores the post-SAtransform `a` coefficients per (grid, variable)
-# and uses a hash of the spectral column to detect staleness.
+# ── Cached solved coefficients for the evaluators of the Fourier-azimuth grids ──────
+# The radial solve (γ-fold + banded solve) of every wavenumber and vertical mode is kept per
+# (grid, variable), so that repeated evaluations of an unchanged grid do not repeat it.
+#
+# An entry holds a copy of everything the solve read that can change: the spectral column and
+# the inhomogeneous border. It is used only if both are still the same bit for
+# bit, so no caller has to invalidate anything. (A hash of the spectral column alone, as before
+# 1.5.1, does not do: the border is not in it, and `hash` of an array of 8192 elements or more
+# reads only a sample of them.) The comparison is one pass over the arrays, without allocating.
 
 struct _AhatCacheEntry
-    spectral_hash::UInt64
+    spectral::Vector{Float64}   # the spectral column of the solve
+    border::Matrix{Float64}     # its border (`_copy_border!`)
     a_coeffs::Matrix{Float64}   # (bDim, n_stripes)
 end
 
 const _AHAT_CACHE = Dict{Tuple{UInt64, Int}, _AhatCacheEntry}()
 const _AHAT_CACHE_LOCK = ReentrantLock()
 
+# Equal bit patterns: a NaN equals itself, and 0.0 is not -0.0.
+function _same_bits(a::AbstractArray{Float64}, b::AbstractArray{Float64})
+    length(a) == length(b) || return false
+    d = zero(UInt64)
+    @inbounds @simd for i in 1:length(a)
+        d |= reinterpret(UInt64, a[i]) ⊻ reinterpret(UInt64, b[i])
+    end
+    return d == 0
+end
+
+# The border that the solves of variable `sv` read. With a registry matrix `M` it is that
+# matrix; without one, the `ahat` of the variable's own radial splines (k = 0, cosine, sine and
+# the per-wavenumber ones), one column for each spline whose condition is inhomogeneous.
+# `_same_border`: is `border` still that? `_copy_border!`: a copy of it, into `border` if it fits.
+_same_border(border::Matrix{Float64}, ::SpringsteelGrid, ::Int, M::Matrix{Float64}) =
+    size(border) == size(M) && _same_bits(border, M)
+function _same_border(border::Matrix{Float64}, source::SpringsteelGrid, sv::Int, ::Nothing)
+    ib = source.ibasis
+    n = 0
+    for k in 0:size(ib.wn, 2), part in (k == 0 ? (1:3) : (2:3))
+        sp = k == 0 ? ib.data[part, sv] : _wn_spline(ib, part, sv, k)
+        CubicBSpline._has_ahat(sp) || continue
+        n += 1
+        n <= size(border, 2) && _same_bits(view(border, :, n), sp.ahat) || return false
+    end
+    return n == size(border, 2)
+end
+
+_copy_border!(border::Matrix{Float64}, ::SpringsteelGrid, ::Int, M::Matrix{Float64}) =
+    size(border) == size(M) ? copyto!(border, M) : copy(M)
+function _copy_border!(::Matrix{Float64}, source::SpringsteelGrid, sv::Int, ::Nothing)
+    ib = source.ibasis
+    columns = Vector{Float64}[]
+    for k in 0:size(ib.wn, 2), part in (k == 0 ? (1:3) : (2:3))
+        sp = k == 0 ? ib.data[part, sv] : _wn_spline(ib, part, sv, k)
+        CubicBSpline._has_ahat(sp) && push!(columns, sp.ahat)
+    end
+    return isempty(columns) ? _NO_BORDER : reduce(hcat, columns)
+end
+const _NO_BORDER = zeros(Float64, 0, 0)
+
+function _cached_coeffs(source::SpringsteelGrid, sv::Int, M)
+    entry = @lock _AHAT_CACHE_LOCK get(_AHAT_CACHE, (objectid(source), sv), nothing)
+    entry === nothing && return nothing
+    _same_bits(entry.spectral, view(source.spectral, :, sv)) || return nothing
+    _same_border(entry.border, source, sv, M) || return nothing
+    return entry.a_coeffs
+end
+
+# The copies of a stale entry are overwritten, so a grid that changes between evaluations
+# (every step of a nested run) does not allocate them again. `a_coeffs` is not reused: a
+# caller may still hold the previous one.
+function _cache_coeffs!(source::SpringsteelGrid, sv::Int, M, a_coeffs::Matrix{Float64})
+    key = (objectid(source), sv)
+    column = view(source.spectral, :, sv)
+    @lock _AHAT_CACHE_LOCK begin
+        old = get(_AHAT_CACHE, key, nothing)
+        spectral = old !== nothing && length(old.spectral) == length(column) ?
+                   copyto!(old.spectral, column) : Vector{Float64}(column)
+        border = _copy_border!(old === nothing ? _NO_BORDER : old.border, source, sv, M)
+        _AHAT_CACHE[key] = _AhatCacheEntry(spectral, border, a_coeffs)
+    end
+    return a_coeffs
+end
+
 function _get_ahat_cache_rl(source::SpringsteelGrid, sv::Int)
     gp = source.params
     b_iDim = gp.b_iDim
     kDim = gp.iDim + gp.patchOffsetL
     n_kslots = 1 + 2 * kDim
-    key = (objectid(source), sv)
-    spec_hash = hash(view(source.spectral, :, sv))
-
-    entry = lock(_AHAT_CACHE_LOCK) do
-        get(_AHAT_CACHE, key, nothing)
-    end
-    if entry !== nothing && entry.spectral_hash == spec_hash
-        return entry.a_coeffs
-    end
+    M = _wavenumber_ahat_matrix(source, sv)     # the coupled border, or nothing
+    cached = _cached_coeffs(source, sv, M)
+    cached === nothing || return cached
 
     # Multi-patch coupling: reload the per-wavenumber border coefficients into
-    # the reused splines before each solve (see gridTransform(_RLGrid)). The
-    # cache key hashes the spectral b only; that is sufficient in practice
-    # because a coupled patch's b changes whenever its neighbors' data does
-    # (every step of a time integration).
-    has_wn_ahat = _has_wavenumber_ahat(source)
-
+    # the reused splines before each solve (see gridTransform(_RLGrid)).
     a_cache = zeros(Float64, b_iDim, n_kslots)
     sp0 = source.ibasis.data[1, sv]
     sp0.b .= view(source.spectral, 1:b_iDim, sv)
-    if has_wn_ahat
-        sp0.ahat .= _get_wavenumber_ahat(source, sv, 0)
-    end
+    _load_slot_ahat!(sp0, M, 0)
     SAtransform!(sp0)
     a_cache[:, 1] .= sp0.a
 
@@ -2001,25 +2083,18 @@ function _get_ahat_cache_rl(source::SpringsteelGrid, sv::Int)
 
         spc = _wn_spline(source.ibasis, 2, sv, k)
         spc.b .= view(source.spectral, p1c:p2c, sv)
-        if has_wn_ahat
-            spc.ahat .= _get_wavenumber_ahat(source, sv, p)
-        end
+        _load_slot_ahat!(spc, M, p)
         SAtransform!(spc)
         a_cache[:, 2k] .= spc.a
 
         sps = _wn_spline(source.ibasis, 3, sv, k)
         sps.b .= view(source.spectral, p1s:p2s, sv)
-        if has_wn_ahat
-            sps.ahat .= _get_wavenumber_ahat(source, sv, p + 1)
-        end
+        _load_slot_ahat!(sps, M, p + 1)
         SAtransform!(sps)
         a_cache[:, 2k + 1] .= sps.a
     end
 
-    lock(_AHAT_CACHE_LOCK) do
-        _AHAT_CACHE[key] = _AhatCacheEntry(spec_hash, a_cache)
-    end
-    return a_cache
+    return _cache_coeffs!(source, sv, M, a_cache)
 end
 
 function _get_ahat_cache_rlz(source::SpringsteelGrid, sv::Int)
@@ -2029,15 +2104,9 @@ function _get_ahat_cache_rlz(source::SpringsteelGrid, sv::Int)
     kDim_wn = gp.iDim + gp.patchOffsetL
     n_kslots = 1 + 2 * kDim_wn
     total_stripes = b_kDim * n_kslots
-    key = (objectid(source), sv)
-    spec_hash = hash(view(source.spectral, :, sv))
-
-    entry = lock(_AHAT_CACHE_LOCK) do
-        get(_AHAT_CACHE, key, nothing)
-    end
-    if entry !== nothing && entry.spectral_hash == spec_hash
-        return entry.a_coeffs
-    end
+    M = _wavenumber_ahat_matrix(source, sv)     # the coupled border, or nothing
+    cached = _cached_coeffs(source, sv, M)
+    cached === nothing || return cached
 
     a_cache = zeros(Float64, b_iDim, total_stripes)
 
@@ -2046,8 +2115,6 @@ function _get_ahat_cache_rlz(source::SpringsteelGrid, sv::Int)
     # does (slots z_slot_base + 0 / 1+p / 2+p with p = (k-1)*2). Without the
     # reload, collar/unstructured evaluation of a coupled patch pins its R3X
     # borders to zero.
-    has_wn_ahat = _has_wavenumber_ahat(source)
-
     for z_b in 1:b_kDim
         r1_base = (z_b - 1) * b_iDim * (1 + kDim_wn * 2) + 1
         r2_base = r1_base + b_iDim - 1
@@ -2055,9 +2122,7 @@ function _get_ahat_cache_rlz(source::SpringsteelGrid, sv::Int)
 
         sp0 = source.ibasis.data[1, sv]
         sp0.b .= view(source.spectral, r1_base:r2_base, sv)
-        if has_wn_ahat
-            sp0.ahat .= _get_wavenumber_ahat(source, sv, stripe_offset + 0)
-        end
+        _load_slot_ahat!(sp0, M, stripe_offset + 0)
         SAtransform!(sp0)
         a_cache[:, stripe_offset + 1] .= sp0.a
 
@@ -2067,27 +2132,20 @@ function _get_ahat_cache_rlz(source::SpringsteelGrid, sv::Int)
 
             spc = _wn_spline(source.ibasis, 2, sv, k)
             spc.b .= view(source.spectral, p1:p2, sv)
-            if has_wn_ahat
-                spc.ahat .= _get_wavenumber_ahat(source, sv, stripe_offset + 1 + p)
-            end
+            _load_slot_ahat!(spc, M, stripe_offset + 1 + p)
             SAtransform!(spc)
             a_cache[:, stripe_offset + 2k] .= spc.a
 
             p1 = p2 + 1;  p2 = p1 + b_iDim - 1
             sps = _wn_spline(source.ibasis, 3, sv, k)
             sps.b .= view(source.spectral, p1:p2, sv)
-            if has_wn_ahat
-                sps.ahat .= _get_wavenumber_ahat(source, sv, stripe_offset + 2 + p)
-            end
+            _load_slot_ahat!(sps, M, stripe_offset + 2 + p)
             SAtransform!(sps)
             a_cache[:, stripe_offset + 2k + 1] .= sps.a
         end
     end
 
-    lock(_AHAT_CACHE_LOCK) do
-        _AHAT_CACHE[key] = _AhatCacheEntry(spec_hash, a_cache)
-    end
-    return a_cache
+    return _cache_coeffs!(source, sv, M, a_cache)
 end
 
 function _clear_ahat_cache!()
@@ -2427,7 +2485,7 @@ function interpolate_to_grid(source::SpringsteelGrid{G1,I1,J1,K1},
         return interpolate_to_grid(
             source::SpringsteelGrid{G1,I1,J1,K1},
             target::SpringsteelGrid{G1,I1,J1,K1};
-            vars=vars, out_of_bounds=out_of_bounds)
+            vars=vars, out_of_bounds=out_of_bounds, coordinate_map=coordinate_map)
     end
 
     sgp = source.params
@@ -2482,7 +2540,7 @@ function interpolate_to_grid!(source::SpringsteelGrid{G1,I1,J1,K1},
         return interpolate_to_grid!(
             source::SpringsteelGrid{G1,I1,J1,K1},
             target::SpringsteelGrid{G1,I1,J1,K1};
-            vars=vars, out_of_bounds=out_of_bounds)
+            vars=vars, out_of_bounds=out_of_bounds, coordinate_map=coordinate_map)
     end
 
     result = interpolate_to_grid(source, target;
