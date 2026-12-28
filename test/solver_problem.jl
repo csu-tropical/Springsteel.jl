@@ -639,6 +639,42 @@ using Springsteel.CubicBSpline, Springsteel.Chebyshev
     # The rings of these grids differ from radius to radius, so the operator is no Kronecker
     # product. The solver took the first ring for all: an RL problem of 756 points was solved for
     # 144, and the solution written to the first 144 rows, without an error.
+    # The rows that hold a wall condition are the Chebyshev walls, nothing else. They used to be
+    # found by comparing the operator row by row with a product computed another way: equal to
+    # the last bit for some processors and matrix sizes, not for others (up to 45 % of the rows of an
+    # RRR grid were taken for walls and their right-hand side was zeroed, without an error).
+    @testset "rows of the wall conditions, $geom" for geom in ("R", "RR", "RZ", "RiRk", "RRR", "ZZ")
+        d(b) = Dict("default" => b)
+        cb, ch = CubicBSpline.R1T0, Chebyshev.R1T0
+        w = geom in ("RZ", "ZZ") ? ch : cb
+        x = geom == "ZZ" ? (iMin = 0.0, iMax = 1.0, iDim = 8, b_iDim = 8, BCL = d(ch), BCR = d(ch)) :
+                           (iMin = 0.0, iMax = 1.0, num_cells = 5, BCL = d(cb), BCR = d(cb))
+        j = geom in ("RR", "RRR") ? (jMin = 0.0, jMax = 1.0, num_cells_j = 4, BCU = d(w), BCD = d(w)) :
+            geom == "ZZ" ? (jMin = 0.0, jMax = 1.0, jDim = 9, b_jDim = 9, BCU = d(w), BCD = d(w)) : (;)
+        k = geom in ("RZ", "RiRk", "RRR") ? (kMin = 0.0, kMax = 1.0, kDim = 12, BCB = d(w), BCT = d(w)) : (;)
+        g = createGrid(SpringsteelGridParameters(; geometry = geom, vars = Dict("u" => 1), x..., j..., k...))
+        P = getGridpoints(g)
+        onwall(r) = geom == "RZ" ? P[r, 2] in (0.0, 1.0) :
+                    geom == "ZZ" ? any(in((0.0, 1.0)), P[r, :]) : false
+        prob = SpringsteelProblem(g, (1.0 * ∂_x^0 - 0.1 * ∂_x^2) * Field(g, "u") => 1.0)
+        @test prob.workspace.bc_rows == filter(onwall, 1:size(P, 1))
+    end
+
+    # u = 1 with u = 0 at the walls: the row of the operator and the row of the condition are the
+    # same, and the condition's value was not imposed (u = 1 at the walls).
+    @testset "a wall condition whose row equals the operator's" begin
+        d(b) = Dict("u" => b, "v" => b)
+        g = createGrid(SpringsteelGridParameters(geometry = "Z", iMin = 0.0, iMax = 1.0, iDim = 10,
+            b_iDim = 10, vars = Dict("u" => 1, "v" => 2), BCL = d(Chebyshev.R1T0), BCR = d(Chebyshev.R1T0)))
+        id = 1.0 * ∂ᵢ^0
+        u, v = Field(g, "u"), Field(g, "v")
+        expected = [0.0; ones(8); 0.0]
+        @test solve(SpringsteelProblem(g, id * u => 1.0)).physical ≈ expected atol = 1e-12
+        solve!(SpringsteelProblem(g, [id * u => 1.0, id * v => 2.0]))
+        @test g.physical[:, 1, 1] ≈ expected atol = 1e-12
+        @test g.physical[:, 2, 1] ≈ 2 .* expected atol = 1e-12
+    end
+
     @testset "Fourier-azimuth grids are refused, $geom" for geom in ("RL", "RLZ", "RLR", "SL", "SLZ", "SLR")
         k = geom[end] == 'Z' ? (kMin = 0.0, kMax = 1.0, kDim = 5) :
             length(geom) == 3 ? (kMin = 0.0, kMax = 1.0, num_cells_k = 3) : (;)

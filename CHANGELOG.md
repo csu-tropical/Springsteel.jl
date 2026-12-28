@@ -97,6 +97,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     condition, an error of up to the size of the field. It is now read at every solve, like a border
     in i. Block systems, which cannot use it, throw an `ArgumentError` when they are solved with
     non-zero data.
+- **`SpringsteelProblem` took ordinary points for wall points.** The rows that hold a Chebyshev wall
+  condition were found by comparing each row of the operator with the same product computed another way,
+  to the last bit. Whether the two agree depends on the processor and the size of the matrix. Where they
+  did not, the equation of that point was solved with a right-hand side of zero, without an error. Seen
+  on RR and RiRk on x86-64 (1 to 7 % of the points; an error 6 to 9 times the right one) and on RRR
+  on x86-64 and Apple arm64 (6 to 45 % of the points; an error 11 times the right one). The rows are now
+  recorded where the condition is imposed. This also imposes a homogeneous Dirichlet condition whose row is
+  the same as the operator's (`1.0 * ∂ᵢ^0 * u => f` with `u = 0` at the walls gave `u = f` there).
 - **`SpringsteelProblem` refuses RL, RLZ, RLR, SL, SLZ and SLR grids** with an `ArgumentError`, as does
   `assemble_operator`. Their rings differ from radius to radius, and the solver took the first one for
   all: a problem of 756 points was solved for 144, without an error. `operator_matrix` still works.

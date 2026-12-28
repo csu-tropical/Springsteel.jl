@@ -1073,20 +1073,21 @@ _secondary_a_coeffs(::Any, b::Vector{Float64}, n::Int) =
     [b; zeros(max(0, n - length(b)))][1:n]
 
 # Apply all boundary conditions for solve().
-# Returns (L_bc, f_bc, gammaBC_total_transpose) where gammaBC_total_transpose
-# maps reduced → full spectral space (or nothing if no spline folding).
+# Returns (L_bc, f_bc, gammaBC_total_transpose, rows) where gammaBC_total_transpose
+# maps reduced → full spectral space (or nothing if no spline folding), and `rows` are the
+# rows that hold a wall condition instead of the operator.
 function _apply_all_bcs(grid::AbstractGrid, L::Matrix{Float64}, f::Vector{Float64}, var_idx::Int, var::String="")
     # Step 1: Build total gammaBC and fold spline BCs
     gammaBC_T = _build_gammaBC_total(grid, var_idx)
     if gammaBC_T !== nothing
         L = L * gammaBC_T
     end
-    _impose_wall_rows!(grid, L, f, gammaBC_T, var_idx, var)
-    return L, f, gammaBC_T
+    rows = _impose_wall_rows!(grid, L, f, gammaBC_T, var_idx, var)
+    return L, f, gammaBC_T, rows
 end
 
 # Steps 2-4: put the Chebyshev wall conditions into `L` (columns folded with `gammaBC_T`, or the
-# full spectral space with `nothing`) and `f`.
+# full spectral space with `nothing`) and `f`. Returns the rows it replaced, ascending.
 function _impose_wall_rows!(grid::AbstractGrid, L::Matrix{Float64}, f::Vector{Float64},
                             gammaBC_T::Union{Nothing, Matrix{Float64}}, var_idx::Int, var::String)
     # Step 2: Build the full evaluation matrix (after gammaBC folding) for BC rows.
@@ -1129,6 +1130,7 @@ function _impose_wall_rows!(grid::AbstractGrid, L::Matrix{Float64}, f::Vector{Fl
     end
 
     ndim = length(active_dims)
+    wall_rows = Int[]
 
     # Step 4: For each Chebyshev dimension with BCs, find boundary rows and
     # replace them with evaluation matrix rows + set RHS to BC value.
@@ -1155,10 +1157,10 @@ function _impose_wall_rows!(grid::AbstractGrid, L::Matrix{Float64}, f::Vector{Fl
 
             # Find all global rows corresponding to this local boundary
             _replace_boundary_rows!(L, f, M_eval, is_neumann ? M_deriv : M_eval,
-                                     didx, local_row, bc_val, phys_dims, is_neumann)
+                                     didx, local_row, bc_val, phys_dims, is_neumann, wall_rows)
         end
     end
-    return nothing
+    return unique!(sort!(wall_rows))      # a corner of two Chebyshev directions comes twice
 end
 
 # The wall conditions `rows` on the FULL spectral space, or `nothing` when they all prescribe zero:
@@ -1198,11 +1200,12 @@ function _build_single_dim_deriv_matrix(grid::AbstractGrid, active_dims::Vector{
     end
 end
 
-# Replace all global rows that correspond to a local boundary in a specific dimension.
+# Replace all global rows that correspond to a local boundary in a specific dimension, and
+# append them to `rows`.
 function _replace_boundary_rows!(L::Matrix{Float64}, f::Vector{Float64},
                                   M_eval::Matrix{Float64}, M_bc::Matrix{Float64},
                                   bc_dim::Int, local_row::Int, bc_val::Float64,
-                                  phys_dims::Vector{Int}, is_neumann::Bool)
+                                  phys_dims::Vector{Int}, is_neumann::Bool, rows::Vector{Int})
     ndim = length(phys_dims)
 
     # Iterate over all combinations of indices in non-BC dimensions
@@ -1225,6 +1228,7 @@ function _replace_boundary_rows!(L::Matrix{Float64}, f::Vector{Float64},
             L[global_row, :] .= M_eval[global_row, :]
         end
         f[global_row] = bc_val
+        push!(rows, global_row)
     end
 end
 

@@ -449,22 +449,11 @@ function _build_local_linear_workspace(grid::AbstractGrid,
         f_tmp .-= ahat_correction
     end
     L_tmp = copy(L_base)
-    L_bc, f_bc0, _ = _apply_all_bcs(grid, L_tmp, f_tmp, var_idx, var)
+    L_bc, f_bc0, _, bc_rows = _apply_all_bcs(grid, L_tmp, f_tmp, var_idx, var)
 
-    # Recover BC row indices + values by comparing the operator row before
-    # and after `_apply_all_bcs`. Operator-side detection catches homogeneous
-    # Dirichlet / Neumann BCs that an f-diff baseline misses (the f-value at
-    # a homogeneous BC row equals the baseline, so f-diff returns zero rows).
-    # BC values themselves come from f_bc0[r], which _apply_all_bcs overwrites with
-    # the condition's value: they do not depend on the border data.
-    bc_rows  = Int[]
-    bc_values = Float64[]
-    @inbounds for r in 1:n_phys
-        if _row_is_bc(L_bc, L_base, r, gammaBC_T)
-            push!(bc_rows, r)
-            push!(bc_values, f_bc0[r])
-        end
-    end
+    # `_apply_all_bcs` has put the conditions' values into f_bc0 at these rows: they do not
+    # depend on the border data.
+    bc_values = f_bc0[bc_rows]
 
     bc_border_rows = ahat_total === nothing || isempty(bc_rows) ? nothing :
                      _border_wall_rows(grid, var_idx, var, bc_rows, n_phys)
@@ -731,7 +720,7 @@ function _build_block_linear_workspace(grid::AbstractGrid,
 
     # Collect BC rows + values per unknown. We re-use _apply_all_bcs on the
     # diagonal cell to extract which rows got replaced and what values were
-    # placed there (matching the S2 technique). The replacement matrix (M_eval
+    # placed there. The replacement matrix (M_eval
     # or M_deriv) is reconstructed per-row into the correct column block,
     # with the remaining columns zeroed.
     bc_rows_global = Int[]
@@ -754,22 +743,19 @@ function _build_block_linear_workspace(grid::AbstractGrid,
 
         L_jj_raw = assemble_operator(grid, diag_terms, var)
         f_zero = zeros(n_phys)
-        L_jj_bc, f_jj_bc, _ =
+        L_jj_bc, f_jj_bc, _, wall_rows =
             _apply_all_bcs(grid, copy(L_jj_raw), f_zero, fld.var_idx, var)
 
-        # f_jj_bc rows that changed from 0 are BC rows.
-        for r in 1:n_phys
-            if f_jj_bc[r] != 0.0 || _row_is_bc(L_jj_bc, L_jj_raw, r, gammaBC_Ts[j])
-                # Overwrite the corresponding row in L_full. The correct
-                # replacement row is L_jj_bc[r, :] in the j'th column block,
-                # zeros elsewhere.
-                global_row = (j - 1) * n_phys + r
-                @views L_full[global_row, :] .= 0.0
-                cols = (col_offsets[j] + 1):col_offsets[j+1]
-                @views L_full[global_row, cols] .= L_jj_bc[r, :]
-                push!(bc_rows_global, global_row)
-                push!(bc_values, f_jj_bc[r])
-            end
+        for r in wall_rows
+            # Overwrite the corresponding row in L_full. The correct
+            # replacement row is L_jj_bc[r, :] in the j'th column block,
+            # zeros elsewhere.
+            global_row = (j - 1) * n_phys + r
+            @views L_full[global_row, :] .= 0.0
+            cols = (col_offsets[j] + 1):col_offsets[j+1]
+            @views L_full[global_row, cols] .= L_jj_bc[r, :]
+            push!(bc_rows_global, global_row)
+            push!(bc_values, f_jj_bc[r])
         end
     end
 
@@ -792,22 +778,6 @@ function _build_block_linear_workspace(grid::AbstractGrid,
                                  bc_rows_global, bc_values,
                                  L_full, F,
                                  f_work, a_raw, phys_out)
-end
-
-# Detect BC rows whose RHS happened to be zero (e.g. homogeneous Dirichlet).
-# In that case the f-difference trick misses them, but the L row will have
-# been replaced by an M_eval row that generally disagrees with the folded
-# raw-row version. Compares the row of the BC'd operator against the row of
-# `L_jj_raw * gammaBC_T` (or raw if no gamma).
-function _row_is_bc(L_bc::Matrix{Float64}, L_raw::Matrix{Float64}, r::Int,
-                    gammaBC_T::Union{Nothing,Matrix{Float64}})
-    if gammaBC_T === nothing
-        @views return L_bc[r, :] != L_raw[r, :]
-    else
-        # Compare L_bc[r, :] against (L_raw * gammaBC_T)[r, :] = L_raw[r, :] * gammaBC_T
-        @views raw_folded = L_raw[r, :]' * gammaBC_T
-        @views return vec(raw_folded) != L_bc[r, :]
-    end
 end
 
 function _solve_block_linear!(prob::SpringsteelProblem, ws::BlockLinearWorkspace)
