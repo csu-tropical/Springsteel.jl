@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.2] - 2027-01-01
+
+### Fixed
+
+- **The values and the slope of a `hydrostatic = true` reference pressure disagreed on B-spline
+  columns** (`calculate_pressure_reference_state`, `exact_pressure_reference_state`). The slope is
+  set to `-g*rho_tbar`; the values are its antiderivative, which was taken with `IInttransform` on
+  the column itself, filter included. The filter weight `(l_q*DX/2pi)^6` is made for a fit of
+  values. In the matrix of the integral it has to be measured against a derivative inner product,
+  and the result depends on the unit of length: in metres, at DX = 500 m and l_q = 2, the integral
+  of a wave of 12.5 km comes out at 0.60 of its size, and that of 6 km at 0.08. On 50 cells over
+  25 km with a tropical sounding the stored pressure was wrong by +217 Pa near 2 km, and its
+  derivative differed from the stored slope by up to 3.5 % below 20 km and 27 % near the lid. A model
+  that reads the slope in one equation and differentiates the values in another gets a spurious
+  source proportional to the vertical velocity.
+  - The pressure is now integrated in units of the cell and without a filter, in both builders and in
+    the fixed-point sweep. Same column: value error 0.14 Pa, slope difference below 0.06 % everywhere.
+    The values converge to the analytic pressure at second order. (Dropping the filter alone would
+    leave an error of 1 Pa at 50 cells that doubles with the number of cells, from the
+    regularisation of the same matrix.)
+  - `dp/dz = -g*rho_tbar` in the stored profile is exact, as before.
+  - The 1 % acceptance check compares with a correct integral now. Profiles that are hydrostatic but
+    were refused on coarse columns (an isothermal layer on 50 cells, 1.3 %) are accepted.
+  - **Who is affected:** references built with `hydrostatic = true` on a spline column. The pressure
+    changes by up to 205 Pa on 50 cells over 25 km and 8 Pa on 100 cells (tropical sounding); the sounding
+    builder's densities, temperature, energy, supersaturation density and sound speed follow it.
+    Results seeded from such a reference have to be made again, and a run should not be continued from a
+    checkpoint of perturbations about the old one.
+  - Bitwise unchanged: `hydrostatic = false`, the entropy-based references, Chebyshev columns, and
+    `IInttransform` itself.
+
 ## [1.5.1] - 2026-12-20
 
 ### Fixed
@@ -1170,7 +1201,8 @@ mixed CubicBSpline / Fourier / Chebyshev bases, the solver framework, grid-to-gr
 interpolation, spectral filtering, multi-patch grid connections, basis-template
 caching, and grid relocation. See the Git tag history for releases prior to 1.1.0.
 
-[Unreleased]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.5.1...HEAD
+[Unreleased]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.5.2...HEAD
+[1.5.2]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.5.1...v1.5.2
 [1.5.1]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/csu-tropical/Springsteel.jl/compare/v1.3.1...v1.4.0

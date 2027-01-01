@@ -483,6 +483,40 @@ function _mean_sound_speed_sq(Tk, rho_d, q_v)
     return sum(c2) / length(c2)
 end
 
+# The column on which the hydrostatic pressure is integrated. `IInttransform` of a spline
+# solves (P1 + Q) a = r, with P1 = <phi', phi'> and the third-derivative penalty Q of the
+# column's own l_q, weighted by eps_q = (l_q*DX/2pi)^6. That weight is made for the fit
+# (P + Q). Against P1 the gain on exp(ikz) is 1/(1 + eps_q*k^4), which carries the unit of
+# length squared: in metres it damps an antiderivative at DX = 500 m and l_q = 2 by half at a
+# wavelength of 12.5 km, not near 2*DX. The regularisation of the null space of P1 (1e-10,
+# absolute) has the same flaw and leaves an error that grows with the number of cells.
+# The pressure is therefore integrated in units of the cell (DX = 1) and without a filter:
+# the integrand is the fitted density, which has been filtered already.
+#
+# One point per cell does not determine the num_cells + 3 coefficients without a penalty; such
+# a column keeps its l_q, harmless in units of the cell. Other bases (Chebyshev) have no filter
+# and are used as they are.
+_hydrostatic_column(column) = column
+function _hydrostatic_column(column::Spline1D)
+    sp = column.params
+    return Spline1D(SplineParameters(
+        xmin = 0.0, xmax = Float64(sp.num_cells), num_cells = sp.num_cells,
+        mubar = sp.mubar, quadrature = sp.quadrature,
+        l_q = sp.mubar == 1 ? sp.l_q : 0.0,
+        BCL = CubicBSpline.R0, BCR = CubicBSpline.R0))
+end
+
+# Antiderivative of `f` at the levels of `column`, equal to `C0` at the bottom of the domain,
+# computed on `icolumn`: `column` itself or its `_hydrostatic_column`.
+function _integrate_from_bottom(column, icolumn, f::AbstractVector{Float64}, C0::Float64)
+    icolumn.uMish[:] .= f
+    if icolumn === column
+        Btransform!(column); Atransform!(column)
+        return IInttransform(column, C0)
+    end
+    return C0 .+ column.params.DX .* IInttransform(icolumn, 0.0)
+end
+
 """
     _hydrostatic_pressure_profile(column, rho_tbar, p_anchor; tol=0.01) -> Matrix
 
@@ -498,18 +532,21 @@ grid, the stored `-(dp̄/dz + g·ρ̄_t)/ρ̄_t` reached **+1.67 m/s²** at 22.6
 balanced vortex's own hydrostatic residual — switching on at the tropopause and growing
 monotonically to the lid. It is a cancellation/scale problem, not the spline operator
 (a centred finite difference of the same `p̄` agrees with the spline derivative to <1 %)
-and not the `l_q` smoothing (identical to 4 digits at l_q = 2.0, 1.0, 0.5, 0.1 and 0.0).
+and not the `l_q` smoothing of that fit (identical to 4 digits at l_q = 2.0, 1.0, 0.5, 0.1
+and 0.0).
 
 Two steps, in order:
 
-1. **Integrate, do not re-fit.** Fit `-g·ρ̄_t` (accurate to 0.03 %) and take its
-   antiderivative with `IInttransform`. The value slot is that antiderivative — the
-   spline whose derivative IS the fit of `-g·ρ̄_t` by construction. The previous code
-   built exactly this pressure and then threw the spline away, re-fitting its VALUES.
+1. **Integrate, do not re-fit, and do not filter.** The value slot is the antiderivative of
+   `-g·ρ̄_t` on the column's mish, taken in units of the cell and without the `l_q` penalty
+   (see `_hydrostatic_column`). Through v1.5.1 it was taken on `column` itself, whose filter
+   acts on an antiderivative at wavelengths of 10 km and more: on 50 cells over 25 km the
+   values were wrong by 200 Pa, and their slope differed from `-g·ρ̄_t` by 3.5 % below 20 km.
 2. **Snap the derivative slots** to `-g·ρ̄_t` and `-g·dρ̄_t/dz`, so the discrete balance
-   is exact to machine precision rather than to fit accuracy. Step 1 is what makes this
-   a ~0.03 % adjustment instead of a 17 % one, i.e. what keeps the value slot and the
-   derivative slots mutually consistent.
+   is exact to machine precision. Step 1 makes this an adjustment of the size of the spline
+   representation error (below 0.1 % on that grid): the values and the slope have to agree,
+   because an advective equation reads the slope where a flux-form one differentiates the
+   values.
 
 The reconstruction is then compared against the input pressure and rejected above
 `tol` (relative). That is the coarse-sounding gate: a sounding too coarse to support a
@@ -521,12 +558,10 @@ function _hydrostatic_pressure_profile(column, rho_tbar::Array{Float64},
     n = size(rho_tbar, 1)
     prof = zeros(Float64, n, 3)
 
-    # (1) antiderivative of the FITTED -g*rho_t; anchor afterwards, since IInttransform's
-    # C0 pins the value at `xmin`, which is not a mish point.
-    column.uMish[:] .= -gravity .* view(rho_tbar, :, 1)
-    Btransform!(column)
-    Atransform!(column)
-    p_int = IInttransform(column, 0.0)
+    # (1) antiderivative of the FITTED -g*rho_t; anchor afterwards, since the constant of
+    # integration pins the value at `xmin`, which is not a mish point.
+    p_int = _integrate_from_bottom(column, _hydrostatic_column(column),
+                                   -gravity .* view(rho_tbar, :, 1), 0.0)
     prof[:, 1] .= p_int .+ (p_anchor[1] - p_int[1])
 
     # (2) exact discrete balance
@@ -623,8 +658,8 @@ no entropy/log-density (P_s, P_xi, P_qv) Newton refinement is required. Condensa
 (`rho_cbar = 0`).
 
 `hydrostatic = true` keeps the antiderivative spline instead of re-fitting its values,
-and snaps the derivative slots, so the stored `dp̄/dz` is in EXACT discrete hydrostatic
-balance (see `_hydrostatic_pressure_profile`). Off by default and bitwise inert
+taken without the column's filter, and snaps the derivative slots, so the stored `dp̄/dz` is
+in EXACT discrete hydrostatic balance and is the slope of the stored values (see `_hydrostatic_pressure_profile`). Off by default and bitwise inert
 when off.
 """
 function calculate_pressure_reference_state(ref_state_file::AbstractString, z::Array{Float64}, column;
@@ -673,12 +708,11 @@ function calculate_pressure_reference_state(ref_state_file::AbstractString, z::A
     # the default so every existing baseline stays bitwise unchanged.
     p_Pa = p .* 100.0
     maxit = hydrostatic ? 200 : 5
+    icolumn = hydrostatic ? _hydrostatic_column(column) : column
     converged = !hydrostatic
     for it in 1:maxit
         rho_t = rho_d .* (1.0 .+ q_v)
-        column.uMish[:] .= (-gravity .* rho_t)[:]
-        Btransform!(column); Atransform!(column)
-        p_next = IInttransform(column, sfc_pressure * 100.0)
+        p_next = _integrate_from_bottom(column, icolumn, -gravity .* rho_t, sfc_pressure * 100.0)
         delta = maximum(abs.(p_next .- p_Pa) ./ p_Pa)
         p_Pa = p_next
         p = p_Pa ./ 100.0
