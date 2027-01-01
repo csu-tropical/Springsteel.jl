@@ -184,6 +184,124 @@
         @test T3[1] > T3[end]
     end
 
+    # `hydrostatic = true` stores the pressure values (an antiderivative of -g*rho_tbar) and its
+    # slope (-g*rho_tbar itself) separately. A flux-form equation differentiates the values,
+    # an advective one reads the slope, so the two must be the same function.
+    @testset "Hydrostatic pressure: values and slope agree" begin
+        import Springsteel: ref_pressure, ref_rho_t
+        H = 25.0e3
+        spline_column(n; mubar = 3, l_q = 2.0, quadrature = :gauss) = Spline1D(SplineParameters(
+            xmin = 0.0, xmax = H, num_cells = n, mubar = mubar, l_q = l_q,
+            quadrature = quadrature, BCL = CubicBSpline.R0, BCR = CubicBSpline.R0))
+
+        # Dry isothermal layer: p is analytic. Levels every 10 m, so that the linear
+        # interpolation of the sounding adds nothing at the accuracy tested here.
+        T0 = 280.0
+        p_isothermal(z) = 1.0e5 * exp(-gravity * z / (Rd * T0))
+        isothermal = tempname()
+        open(isothermal, "w") do io
+            println(io, "1000.0 $T0 0.0")
+            foreach(zi -> println(io, "$zi $(T0 * (1.0e5 / p_isothermal(zi))^(Rd / Cpd)) 0.0"),
+                    10.0:10.0:H)
+        end
+        # A moist tropical sounding with the slope breaks of a real one (z, theta, q_v)
+        tropical = tempname()
+        open(tropical, "w") do io
+            println(io, "1014.8 298.8 18.65")
+            for (zi, th, qv) in ((124.0, 299.6, 18.5), (810.0, 301.7, 15.3), (1541.0, 304.6, 12.0),
+                                 (3178.0, 312.3, 6.9), (5887.0, 324.9, 2.5), (7596.0, 332.5, 1.1),
+                                 (9690.0, 338.9, 0.3), (10949.0, 342.2, 0.1), (12418.0, 345.9, 0.03),
+                                 (14203.0, 352.0, 0.01), (16590.0, 381.0, 0.0), (18550.0, 433.0, 0.0),
+                                 (20700.0, 502.0, 0.0), (23900.0, 615.0, 0.0), (26500.0, 720.0, 0.0))
+                println(io, "$zi $th $qv")
+            end
+        end
+
+        # d/dz of the stored values, on a column of the same mish without a filter of its own,
+        # against the stored slope: largest difference relative to the local slope, lid included
+        function slope_mismatch(rs, column)
+            sp = column.params
+            bare = Spline1D(SplineParameters(xmin = sp.xmin, xmax = sp.xmax,
+                num_cells = sp.num_cells, mubar = sp.mubar, quadrature = sp.quadrature,
+                l_q = 0.0, BCL = CubicBSpline.R0, BCR = CubicBSpline.R0))
+            p = ref_pressure(rs)
+            bare.uMish .= p[:, 1]
+            Btransform!(bare); Atransform!(bare)
+            return maximum(abs.(Ixtransform(bare) ./ p[:, 2] .- 1.0))
+        end
+        # the exact builder reads back a file of the same column
+        function through_file(z, column)
+            p = p_isothermal.(z)
+            path = tempname()
+            open(path, "w") do io
+                foreach(i -> println(io, "$(z[i]) $(p[i]) $(p[i] / (Rd * T0)) 0.0 0.0"), eachindex(z))
+            end
+            rs = Springsteel.exact_pressure_reference_state(path, z, column; hydrostatic = true)
+            rm(path; force = true)
+            return rs
+        end
+
+        smooth_error = Float64[]
+        @testset "num_cells = $n" for (n, tol_smooth, tol_breaks, tol_file) in
+                ((25, 3e-4, 2e-3, 5e-5), (50, 1e-4, 1e-3, 1e-5),
+                 (100, 5e-5, 5e-4, 2e-6), (200, 2e-5, 2.5e-4, 2e-6))
+            column = spline_column(n)
+            z = collect(column.mishPoints)
+            smooth = Springsteel.calculate_pressure_reference_state(isothermal, z, column;
+                                                                    hydrostatic = true)
+            breaks = Springsteel.calculate_pressure_reference_state(tropical, z, column;
+                                                                    hydrostatic = true)
+            file = through_file(z, column)
+            @test slope_mismatch(smooth, column) < tol_smooth
+            @test slope_mismatch(file, column) < tol_file
+            @test slope_mismatch(breaks, column) < tol_breaks
+            for rs in (smooth, breaks, file)            # the slope stays the exact balance
+                @test ref_pressure(rs)[:, 2] == -gravity .* ref_rho_t(rs)[:, 1]
+                @test ref_pressure(rs)[:, 3] == -gravity .* ref_rho_t(rs)[:, 2]
+            end
+            @test maximum(abs.(ref_pressure(file)[:, 1] .- p_isothermal.(z))) < 0.2      # [Pa]
+            push!(smooth_error, maximum(abs.(ref_pressure(smooth)[:, 1] .- p_isothermal.(z))))
+        end
+        # The values converge to the analytic pressure, at second order: the sounding reader
+        # gives the first level, which lies above the ground, the surface values.
+        @test all(smooth_error[1:end-1] ./ smooth_error[2:end] .> 3.5)
+        @test smooth_error[2] < 5.0          # 50 cells [Pa]
+        @test smooth_error[end] < 0.3        # 200 cells [Pa]
+
+        # The antiderivative is that of the column's mish, whatever the points per cell or
+        # the quadrature
+        @testset "mubar = $mubar, $quadrature" for mubar in 1:4, quadrature in (:gauss, :regular)
+            column = spline_column(50; mubar = mubar, quadrature = quadrature)
+            z = collect(column.mishPoints)
+            rho_tbar = zeros(length(z), 3)
+            p = p_isothermal.(z)
+            rho_tbar[:, 1] .= p ./ (Rd * T0)
+            prof = Springsteel._hydrostatic_pressure_profile(column, rho_tbar, p)
+            @test maximum(abs.(prof[:, 1] .- p)) < (mubar == 1 ? 1.0 : 0.01)   # [Pa]
+        end
+
+        # Chebyshev columns have no filter: the slope was and is consistent
+        cheb = Chebyshev.Chebyshev1D(Chebyshev.ChebyshevParameters(zmin = 0.0, zmax = 10000.0,
+            zDim = 64, bDim = 64, BCB = Chebyshev.R0, BCT = Chebyshev.R0))
+        zc = collect(cheb.mishPoints)
+        rs = Springsteel.calculate_pressure_reference_state(moist_file, zc, cheb; hydrostatic = true)
+        cheb.uMish .= ref_pressure(rs)[:, 1]
+        Btransform!(cheb); Atransform!(cheb)
+        @test maximum(abs.(Ixtransform(cheb) ./ ref_pressure(rs)[:, 2] .- 1.0)) < 1e-6
+
+        # The entropy-based references store the derivative of the fitted values themselves
+        column = spline_column(50)
+        rs = Springsteel.calculate_reference_state(tropical, collect(column.mishPoints), column)
+        bare = spline_column(50; l_q = 0.0)
+        for prof in (ref_entropy(rs), ref_rho_d(rs), ref_rho_v(rs), Springsteel.ref_sigma(rs))
+            bare.uMish .= prof[:, 1]
+            Btransform!(bare); Atransform!(bare)
+            @test maximum(abs.(Ixtransform(bare) .- prof[:, 2])) < 1e-9 * maximum(abs.(prof[:, 2]))
+        end
+        rm(isothermal; force = true)
+        rm(tropical; force = true)
+    end
+
     rm(dry_file; force=true)
     rm(moist_file; force=true)
 end

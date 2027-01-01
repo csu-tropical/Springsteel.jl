@@ -115,10 +115,19 @@ Two things make this exact rather than approximate, and both matter:
    integrating the fitted $-g\rho_t$; re-fitting that result's *values* costs ~0.03%,
    which on $10^5$ Pa is ~30 Pa, or ~0.06 Pa/m across a 500 m cell — 10–17% of $g\rho_t$
    where $p$ is small. The antiderivative is used for the value slot and the derivative
-   slots are snapped to $-g\bar\rho_t$, making the balance exact. Step 1 is what makes
-   that snap a 0.03% adjustment instead of a 17% one.
+   slots are snapped to $-g\bar\rho_t$, making the balance exact.
 
-With both in place, $-(\mathrm{d}p/\mathrm{d}z + g\rho_t)/\rho_t$ is 0.0 at every level.
+The antiderivative is taken on the column's own mish, but in units of the cell and without
+the $l_q$ filter. The filter weight $\varepsilon_q = (l_q \Delta x / 2\pi)^6$ is made for the
+fit of values; in the matrix of the integral, $P^{(1)} + Q$, it damps a wave $e^{ikz}$ by
+$1/(1 + \varepsilon_q k^4)$, which is not dimensionless. In metres, at $\Delta x = 500$ m and
+$l_q = 2$, it halves the integral at a wavelength of about 12.5 km. Through v1.5.1 the values
+carried that error (+217 Pa at 2 km on 50 cells over 25 km), so their derivative was not the
+stored slope. The two now agree to the accuracy of the spline representation, below 0.1% on
+that grid. A model needs both: an advective equation reads the slope where a flux-form one
+differentiates the values.
+
+With these in place, $-(\mathrm{d}p/\mathrm{d}z + g\rho_t)/\rho_t$ is 0.0 at every level.
 
 Because the same entry point serves both the sounding and exact builders, a values-only
 `.ref` round trip also carries a balanced reference, with no file-format change.
