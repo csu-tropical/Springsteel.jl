@@ -280,9 +280,21 @@
             @test maximum(abs.(prof[:, 1] .- p)) < (mubar == 1 ? 1.0 : 0.01)   # [Pa]
         end
 
+        # The column of the integral: the same mish in units of the cell, free ends, no filter
+        # except with one point per cell, where the fit needs it
+        for mubar in 1:4, quadrature in (:gauss, :regular)
+            kcolumn = spline_column(20; mubar = mubar, l_q = 1.5, quadrature = quadrature)
+            icolumn = Springsteel._hydrostatic_column(kcolumn)
+            @test icolumn.params.DX == 1.0
+            @test icolumn.mishPoints .* kcolumn.params.DX ≈ kcolumn.mishPoints
+            @test icolumn.params.l_q == (mubar == 1 ? 1.5 : 0.0)
+            @test icolumn.params.BCL == icolumn.params.BCR == CubicBSpline.R0
+        end
+
         # Chebyshev columns have no filter: the slope was and is consistent
         cheb = Chebyshev.Chebyshev1D(Chebyshev.ChebyshevParameters(zmin = 0.0, zmax = 10000.0,
             zDim = 64, bDim = 64, BCB = Chebyshev.R0, BCT = Chebyshev.R0))
+        @test Springsteel._hydrostatic_column(cheb) === cheb
         zc = collect(cheb.mishPoints)
         rs = Springsteel.calculate_pressure_reference_state(moist_file, zc, cheb; hydrostatic = true)
         cheb.uMish .= ref_pressure(rs)[:, 1]
