@@ -268,6 +268,103 @@
         @test smooth_error[2] < 5.0          # 50 cells [Pa]
         @test smooth_error[end] < 0.3        # 200 cells [Pa]
 
+        # The fixed point of the builder amplifies the error of its start by the depth of the
+        # column in scale heights. Coarse columns used to overshoot to a negative pressure.
+        @testset "coarse column, $n cells, mubar = $mubar" for (n, mubar, tol_slope) in
+                ((6, 3, 1e-2), (8, 3, 1e-2), (10, 3, 5e-3), (14, 3, 5e-3), (18, 3, 2e-3),
+                 (20, 3, 2e-3), (22, 3, 2e-3), (24, 3, 2e-3), (26, 3, 2e-3),
+                 (10, 2, 5e-3), (20, 2, 2e-3), (30, 2, 2e-3), (10, 1, Inf), (50, 1, Inf))
+            column = spline_column(n; mubar = mubar)
+            z = collect(column.mishPoints)
+            smooth = Springsteel.calculate_pressure_reference_state(isothermal, z, column;
+                                                                    hydrostatic = true)
+            breaks = Springsteel.calculate_pressure_reference_state(tropical, z, column;
+                                                                    hydrostatic = true)
+            for rs in (smooth, breaks)
+                p = ref_pressure(rs)
+                @test all(p[:, 1] .> 0.0)
+                @test all(diff(p[:, 1]) .< 0.0)
+                @test p[:, 2] == -gravity .* ref_rho_t(rs)[:, 1]
+                # (one point per cell: the unfiltered fit of slope_mismatch is singular)
+                mubar > 1 && @test slope_mismatch(rs, column) < tol_slope
+            end
+            # what is left is the error of the first level (the reader gives it the surface
+            # values), first order in its height
+            @test maximum(abs.(ref_pressure(smooth)[:, 1] ./ p_isothermal.(z) .- 1.0)) <
+                  4.0 * gravity * z[1] / (Rd * T0)
+        end
+
+        # Same fixed point as v1.5.1's start gave with the integral of 1.5.2, where that
+        # converged (values of the sweep from the log-pressure march) [Pa]
+        @testset "the start does not change the solution" begin
+            column = spline_column(50)
+            rs = Springsteel.calculate_pressure_reference_state(tropical,
+                     collect(column.mishPoints), column; hydrostatic = true)
+            @test ref_pressure(rs)[[1, 75, 150], 1] ≈ [100837.00859352376, 19878.456610296387, 2614.7329604981933] rtol = 1e-10
+        end
+
+        # The start is the solution itself where theta_rho is uniform
+        @testset "start from the Exner function" begin
+            column = spline_column(10)
+            z = collect(column.mishPoints)
+            for q in (0.0, 0.01)
+                theta_rho = 300.0 * (1.0 + q / Springsteel.Thermodynamics.Eps) / (1.0 + q)
+                exact = @. 1.0e5 * (1.0 - gravity * z / (Cpd * theta_rho))^(Cpd / Rd)
+                start = Springsteel._exner_hydrostatic_pressure(column,
+                    Springsteel._hydrostatic_column(column), fill(300.0, 30), fill(q, 30),
+                    1.0e5, "10 cells")
+                @test start ≈ exact rtol = 1e-8
+            end
+        end
+
+        # Where there is no solution the error names the column and the remedy
+        @testset "errors of the hydrostatic fixed point" begin
+            neutral = tempname()                # theta = 300 K: p = 0 at 30.7 km
+            write(neutral, "1000.0 300.0 0.0\n100000.0 300.0 0.0\n")
+            cold = tempname()                   # isothermal, 250 K: 11 scale heights to 80 km
+            open(cold, "w") do io
+                println(io, "1000.0 250.0 0.0")
+                foreach(zi -> println(io, "$zi $(250.0 * exp(gravity * zi / (Cpd * 250.0))) 0.0"),
+                        100.0:100.0:80.0e3)
+            end
+            function message(file, top, n; hydrostatic = true)
+                column = Spline1D(SplineParameters(xmin = 0.0, xmax = top, num_cells = n,
+                    mubar = 3, l_q = 2.0, BCL = CubicBSpline.R0, BCR = CubicBSpline.R0))
+                try
+                    Springsteel.calculate_pressure_reference_state(file,
+                        collect(column.mishPoints), column; hydrostatic)
+                    return ""
+                catch err
+                    err isa DomainError || rethrow()
+                    return sprint(showerror, err)
+                end
+            end
+            no_solution = message(neutral, 35.0e3, 20)
+            @test occursin("reaches zero below the top of the column", no_solution)
+            @test occursin("20 cells of 1750.0 m, 60 levels", no_solution)
+            @test occursin("Lower the top", no_solution)
+
+            too_deep = message(cold, 80.0e3, 10)
+            @test occursin("gives a pressure of -", too_deep)
+            @test occursin("10 cells of 8000.0 m, 30 levels", too_deep)
+            @test occursin("Use more cells or levels, or lower the top", too_deep)
+
+            unconverged = message(neutral, 30.0e3, 10)
+            @test occursin("did not converge in 200 sweeps", unconverged)
+            @test occursin("10 cells of 3000.0 m", unconverged)
+
+            inaccurate = message(tropical, H, 3)
+            @test occursin("does not support a discrete hydrostatic state", inaccurate)
+            @test occursin("3 cells of", inaccurate)
+
+            # the five sweeps of the default start from the march, as before
+            default = message(tropical, H, 10; hydrostatic = false)
+            @test occursin("gives a pressure of -", default)
+            @test occursin("`hydrostatic = true`", default)
+            rm(neutral; force = true)
+            rm(cold; force = true)
+        end
+
         # The antiderivative is that of the column's mish, whatever the points per cell or
         # the quadrature
         @testset "mubar = $mubar, $quadrature" for mubar in 1:4, quadrature in (:gauss, :regular)
@@ -300,6 +397,7 @@
         cheb.uMish .= ref_pressure(rs)[:, 1]
         Btransform!(cheb); Atransform!(cheb)
         @test maximum(abs.(Ixtransform(cheb) ./ ref_pressure(rs)[:, 2] .- 1.0)) < 1e-6
+        @test Springsteel._column_resolution(cheb, [0.0, 10.0]) == "2 levels up to z = 10.0 m"
 
         # The entropy-based references store the derivative of the fitted values themselves
         column = spline_column(50)

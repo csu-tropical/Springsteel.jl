@@ -35,8 +35,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     builder's densities, temperature, energy, supersaturation density and sound speed follow it.
     Results seeded from such a reference have to be made again, and a run should not be continued from a
     checkpoint of perturbations about the old one.
-  - Bitwise unchanged: `hydrostatic = false`, the entropy-based references, Chebyshev columns, and
-    `IInttransform` itself.
+  - Unchanged: `hydrostatic = false`, the entropy-based references and `IInttransform` itself
+    (bitwise); Chebyshev columns (to rounding, see the next entry).
+- **`calculate_pressure_reference_state(...; hydrostatic = true)` failed on coarse or deep columns**
+  with `DomainError: Exponentiation yielding a complex result` (three points per cell, 25 km: 26
+  cells or fewer with a midlatitude squall-line sounding, 22 or fewer with a tropical one; one point
+  per cell: up to 100 cells; 35 km and higher: every column tried, up to 160 cells). The fixed point on
+  the pressure alternates around the solution and amplifies the error of its start by the depth of
+  the column in scale heights. The start was a log-pressure march that uses the temperature of the
+  level below and is too high by an amount proportional to the level spacing, so on a coarse column
+  the next pressure was negative. The sweep now starts from the Exner function, in which hydrostatic
+  balance is a single integral.
+  - Columns that converged before converge to the same state: 22 columns compared, pressure equal to
+    3e-13 and every profile to 1.1e-12, relative. `hydrostatic = false` keeps its start and its five
+    sweeps, bitwise.
+  - Where no positive pressure is found (a column deeper than the atmosphere of the sounding, or too
+    coarse for its depth) the error gives the cells and levels of the column and the remedy, for
+    `hydrostatic = false` too. The 1 % acceptance check names them as well.
 
 ## [1.5.1] - 2026-12-20
 
