@@ -517,6 +517,29 @@ function _integrate_from_bottom(column, icolumn, f::AbstractVector{Float64}, C0:
     return C0 .+ column.params.DX .* IInttransform(icolumn, 0.0)
 end
 
+# Pressure [Pa] in hydrostatic balance with pointwise (theta, q_v), `p_sfc_Pa` at the bottom of
+# the domain: the start of the fixed point below. In the Exner function balance is linear,
+#     d(pi)/dz = -g/(Cpd*theta_rho),   theta_rho = theta*(1 + q_v/Eps)/(1 + q_v),
+# so one integration gives the solution up to the discretisation error, and no iteration on
+# the pressure is involved.
+function _exner_hydrostatic_pressure(column, icolumn, theta, q_v, p_sfc_Pa, resolution)
+    theta_rho = theta .* (1.0 .+ q_v ./ Eps) ./ (1.0 .+ q_v)
+    exner = _integrate_from_bottom(column, icolumn, -gravity ./ (Cpd .* theta_rho),
+                                   (p_sfc_Pa / (100.0 * p_0))^(Rd / Cpd))
+    k = findfirst(<=(0.0), exner)
+    k === nothing || throw(DomainError(exner[k],
+        "the hydrostatic pressure of the sounding reaches zero below the top of the column " *
+        "(level $k of $resolution): its theta is too low for a column this deep. Lower the " *
+        "top of the column or correct the upper part of the sounding."))
+    return 100.0 .* p_0 .* exner.^(Cpd / Rd)
+end
+
+# The resolution of a column, for error messages
+_column_resolution(column, z) = "$(length(z)) levels up to z = $(z[end]) m"
+_column_resolution(column::Spline1D, z) =
+    "$(column.params.num_cells) cells of $(column.params.DX) m, " *
+    "$(length(z)) levels up to z = $(z[end]) m"
+
 """
     _hydrostatic_pressure_profile(column, rho_tbar, p_anchor; tol=0.01) -> Matrix
 
@@ -549,12 +572,13 @@ Two steps, in order:
    values.
 
 The reconstruction is then compared against the input pressure and rejected above
-`tol` (relative). That is the coarse-sounding gate: a sounding too coarse to support a
-discrete hydrostatic state on the requested grid must fail loudly, not silently produce
-an unbalanced reference.
+`tol` (relative). Where the column is too coarse for the sounding, or the input is not
+balanced, the build must fail loudly, not silently produce an unbalanced reference.
+`resolution` describes the column in that error.
 """
 function _hydrostatic_pressure_profile(column, rho_tbar::Array{Float64},
-                                       p_anchor::AbstractVector{Float64}; tol::Float64=0.01)
+                                       p_anchor::AbstractVector{Float64}; tol::Float64=0.01,
+                                       resolution::String="$(size(rho_tbar, 1)) levels")
     n = size(rho_tbar, 1)
     prof = zeros(Float64, n, 3)
 
@@ -568,15 +592,16 @@ function _hydrostatic_pressure_profile(column, rho_tbar::Array{Float64},
     prof[:, 2] .= -gravity .* view(rho_tbar, :, 1)
     prof[:, 3] .= -gravity .* view(rho_tbar, :, 2)
 
-    # The coarse-sounding gate
+    # The accuracy gate
     err, k = findmax(abs.(prof[:, 1] .- p_anchor) ./ p_anchor)
     err <= tol || throw(DomainError(err,
         "the input sounding does not support a discrete hydrostatic state on this " *
         "grid: re-integrating dp/dz = -g*rho_t from the fitted density reproduces the " *
         "input pressure to only $(round(100*err, sigdigits=3)) % (tolerance " *
         "$(round(100*tol, sigdigits=3)) %), worst at level $k, " *
-        "p_in = $(p_anchor[k]) Pa vs p_hydrostatic = $(prof[k, 1]) Pa. Refine the " *
-        "sounding's vertical resolution or coarsen the model grid."))
+        "p_in = $(p_anchor[k]) Pa vs p_hydrostatic = $(prof[k, 1]) Pa. The column has " *
+        "$resolution. Use more cells or levels; if that does not help, the input pressure " *
+        "and density are not in balance."))
     return prof
 end
 
@@ -603,7 +628,8 @@ function _pressure_reference(z, column, p_Pa, rho_d, rho_v, rho_c; hydrostatic::
     gamma = (C_vt .+ R_m) ./ C_vt
     sound = sum(gamma .* p_Pa ./ rho_t) / length(p_Pa)
     rho_tbar = _profile(column, rho_t)
-    pbar = hydrostatic ? _hydrostatic_pressure_profile(column, rho_tbar, p_Pa) :
+    pbar = hydrostatic ? _hydrostatic_pressure_profile(column, rho_tbar, p_Pa;
+                                                         resolution = _column_resolution(column, z)) :
                          _profile(column, p_Pa)
     return PressureReferenceState(
         pbar, _profile(column, rho_d), _profile(column, rho_v),
@@ -659,8 +685,12 @@ no entropy/log-density (P_s, P_xi, P_qv) Newton refinement is required. Condensa
 
 `hydrostatic = true` keeps the antiderivative spline instead of re-fitting its values,
 taken without the column's filter, and snaps the derivative slots, so the stored `dp̄/dz` is
-in EXACT discrete hydrostatic balance and is the slope of the stored values (see `_hydrostatic_pressure_profile`). Off by default and bitwise inert
-when off.
+in EXACT discrete hydrostatic balance and is the slope of the stored values (see
+`_hydrostatic_pressure_profile`). The sweep then starts from the balanced Exner function of the
+sounding and runs to convergence. Off by default and bitwise inert when off.
+
+Throws a `DomainError` that names the resolution of the column where no positive pressure
+can be found on it.
 """
 function calculate_pressure_reference_state(ref_state_file::AbstractString, z::Array{Float64}, column;
                                             hydrostatic::Bool=false)
@@ -691,8 +721,8 @@ function calculate_pressure_reference_state(ref_state_file::AbstractString, z::A
     # Fixed-point refinement: spectrally integrate dp/dz = -g*rho_t, then update
     # T (theta, Exner), rho_d (EOS) from the new pressure.
     #
-    # The sweep OSCILLATES before it settles — it is a damped alternation, not a
-    # monotone approach — so a fixed count leaves the returned (p, rho_d) pair
+    # From the march above the sweep OSCILLATES before it settles — it is a damped
+    # alternation, not a monotone approach — so a fixed count leaves the returned (p, rho_d) pair
     # inconsistent by wherever the swing happened to be. On the 50-cell / 25 km
     # tropical-cyclone grid with the Dunion MT sounding, the lid pressure runs
     #
@@ -706,13 +736,36 @@ function calculate_pressure_reference_state(ref_state_file::AbstractString, z::A
     #
     # `hydrostatic = true` iterates to convergence instead. The legacy `1:5` is kept as
     # the default so every existing baseline stays bitwise unchanged.
+    #
+    # The swing is a property of the iteration: more mass below z lowers the next p(z), less
+    # mass raises it. Its first amplitude is the error of the start, multiplied by the depth
+    # in scale heights. The march above extrapolates with the warmer level below and is high
+    # by O(dz) (7 % at the lid for 20 cells over 25 km). Where the swing exceeds the pressure
+    # itself the next iterate is negative, and its Exner function is undefined.
+    # `hydrostatic = true` therefore starts from the balanced Exner function, which has only
+    # the discretisation error; the fixed point is the same.
     p_Pa = p .* 100.0
     maxit = hydrostatic ? 200 : 5
     icolumn = hydrostatic ? _hydrostatic_column(column) : column
+    resolution = _column_resolution(column, z)
+    if hydrostatic
+        p_Pa = _exner_hydrostatic_pressure(column, icolumn, theta, q_v, sfc_pressure * 100.0,
+                                           resolution)
+        p = p_Pa ./ 100.0
+        Tk = theta ./ (p_0 ./ p).^(Rd / Cpd)
+        rho_d = 100.0 .* (p .- vapor_pressure.(p, q_v)) ./ (Tk .* Rd)
+    end
     converged = !hydrostatic
     for it in 1:maxit
         rho_t = rho_d .* (1.0 .+ q_v)
         p_next = _integrate_from_bottom(column, icolumn, -gravity .* rho_t, sfc_pressure * 100.0)
+        k = findfirst(<=(0.0), p_next)
+        k === nothing || throw(DomainError(p_next[k],
+            "the hydrostatic sweep for '$ref_state_file' gives a pressure of $(p_next[k]) Pa " *
+            "at z = $(z[k]) m (sweep $it): the column of $resolution is too coarse for its " *
+            "depth. Use more cells or levels, or lower the top of the column" *
+            (hydrostatic ? "." : "; `hydrostatic = true` starts closer to the solution and " *
+                                 "accepts coarser columns.")))
         delta = maximum(abs.(p_next .- p_Pa) ./ p_Pa)
         p_Pa = p_next
         p = p_Pa ./ 100.0
@@ -726,8 +779,9 @@ function calculate_pressure_reference_state(ref_state_file::AbstractString, z::A
     end
     converged || throw(DomainError(maxit,
         "the hydrostatic fixed point did not converge in $maxit sweeps for " *
-        "'$ref_state_file' on this grid. The sounding's (theta, q_v) profile and the " *
-        "hydrostatic integral are not mutually consistent to 1e-12."))
+        "'$ref_state_file' on the column of $resolution: the pressure at the top, " *
+        "$(p_Pa[end]) Pa, still changes by more than 1e-12 of itself. Lower the top of the " *
+        "column, or use more cells or levels."))
 
     rho_v = rho_d .* q_v
     rho_c = zeros(Float64, nlevels)

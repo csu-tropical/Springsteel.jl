@@ -110,6 +110,10 @@ Two things make this exact rather than approximate, and both matter:
    settles, so a fixed small iteration count stops it mid-swing. On a 50-cell / 25 km
    tropical-cyclone grid with the Dunion moist-tropical sounding, the lid pressure runs
    1912 → 4010 → 1512 → 3550 → 2273 → … → 2707 Pa. It now sweeps to `1e-12` or throws.
+   The swing starts from the error of the first guess, so the sweep starts from the Exner
+   function, in which hydrostatic balance is a single integral. Coarse and deep columns
+   converge too; where there is no positive pressure, the error names the column's
+   resolution and the remedy.
 
 2. **The pressure antiderivative is kept, not re-fitted.** Pressure is built by
    integrating the fitted $-g\rho_t$; re-fitting that result's *values* costs ~0.03%,
